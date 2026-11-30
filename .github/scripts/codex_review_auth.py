@@ -148,14 +148,26 @@ def persist(store: Variables, until: int, now: float) -> None:
     print(f"Codex API fallback persisted; token retry after UTC epoch {until}")
 
 
-def restore(store: Variables, now: float) -> None:
+def restore(store: Variables, now: float, confirmed_until: str | None = None) -> bool:
+    """Delete the fallback state once its window is over; True when deleted.
+
+    `confirmed_until` is the UNTIL value a successful access-token probe was
+    run under (reviewer_quota_check.py, AT-3851): the window counts as over
+    before its epoch, but only while UNTIL still holds that value.
+    """
     original = store.get(UNTIL)
-    until = _epoch(original)
-    if until is not None and until > now:
-        print(f"Codex token restoration not due; UTC epoch {until}")
-        return
-    if original is None and store.get(FORCE) is None:
-        return
+    if confirmed_until is not None:
+        if original != confirmed_until:
+            raise ControlPlaneError(
+                "Quota state changed during restoration; retry later"
+            )
+    else:
+        until = _epoch(original)
+        if until is not None and until > now:
+            print(f"Codex token restoration not due; UTC epoch {until}")
+            return False
+        if original is None and store.get(FORCE) is None:
+            return False
     # Re-read before deleting: a review may have renewed an expired window.
     if store.get(UNTIL) != original:
         raise ControlPlaneError("Quota state changed during restoration; retry later")
@@ -164,6 +176,7 @@ def restore(store: Variables, now: float) -> None:
         raise ControlPlaneError("Quota state changed during restoration; retry later")
     store.delete(UNTIL)
     print("Codex access-token preference restored")
+    return True
 
 
 def _reset_epoch(text: str | None, now: float) -> int:
@@ -262,6 +275,12 @@ def _login(credential: str, mode: str, destination: Path) -> bytes:
         raise ValueError("Codex login produced an empty auth store")
     auth_file.chmod(0o600)
     return data
+
+
+def login_access_token(token: str, destination: Path) -> None:
+    """Store an access-token login in `destination` (a CODEX_HOME), as
+    prepare does; raises ValueError on a failed login."""
+    _login(token, "access-token", destination)
 
 
 def prepare(home: Path, store: Variables | None, now: float) -> None:

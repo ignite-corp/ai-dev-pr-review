@@ -67,8 +67,17 @@ def _control_checkouts() -> list[tuple[str, list[dict[str, Any]], int]]:
     return found
 
 
-_CHECKOUTS = _control_checkouts()
+# Jobs that by design hold no App key at all, so there is no scripts token to
+# mint: reviewer-quota-check.yml's probe job runs third-party CLIs with the
+# reviewer credentials, and keeps every App key out of that job (AT-3851).
+# Its checkout reads this repository only while it is public.
+_NO_APP_KEY_JOBS = ("workflows/reviewer-quota-check.yml:probe[",)
+
+_ALL_CHECKOUTS = _control_checkouts()
+_CHECKOUTS = [c for c in _ALL_CHECKOUTS if not c[0].startswith(_NO_APP_KEY_JOBS)]
 _IDS = [label for label, _, _ in _CHECKOUTS]
+_KEYLESS = [c for c in _ALL_CHECKOUTS if c[0].startswith(_NO_APP_KEY_JOBS)]
+_KEYLESS_IDS = [label for label, _, _ in _KEYLESS]
 
 
 def _by_id(steps: list[dict[str, Any]], step_id: str) -> tuple[int, dict[str, Any]]:
@@ -139,6 +148,23 @@ def test_the_mint_runs_only_when_the_checkout_does_and_the_key_is_there(
     assert _clauses(key.get("if")) == checkout_gate, label
     if label.startswith(_AGGREGATE_LABEL):
         assert checkout_gate == {_SKIP_GATE}
+
+
+def test_the_scan_finds_the_keyless_checkouts() -> None:
+    assert len(_KEYLESS) == len(_NO_APP_KEY_JOBS)
+
+
+@pytest.mark.parametrize("checkout", _KEYLESS, ids=_KEYLESS_IDS)
+def test_a_job_that_holds_no_app_key_mints_nothing(
+    checkout: tuple[str, list[dict[str, Any]], int],
+) -> None:
+    label, steps, index = checkout
+    with_ = steps[index].get("with") or {}
+    assert "token" not in with_, label
+    assert with_.get("persist-credentials") is False, f"{label} persists its token"
+    for step in steps:
+        assert "create-github-app-token" not in str(step.get("uses", "")), label
+        assert "REVIEWER_APP_PRIVATE_KEY" not in str(step), label
 
 
 def test_the_scan_finds_the_aggregate_checkout() -> None:

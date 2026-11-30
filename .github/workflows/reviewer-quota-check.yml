@@ -1,0 +1,209 @@
+name: reviewer-quota-check
+
+# Hourly reviewer quota check (AT-3851), called by the runner on its
+# schedule: the runner already holds every credential this needs, among them
+# COPILOT_GITHUB_TOKEN, which is granted to the runner alone. For each
+# reviewer one row in the job summary: the path the next review takes, what
+# was done, and a fixed error code (reviewer_quota_check.py). Claude and
+# Codex are probed on their subscription credential only while an
+# auto-switch window is open, and restored early when the probe succeeds;
+# a window that has passed is restored without probing, as before.
+#
+# Called, not scheduled here: one hourly job, in the runner. Its scripts
+# come from the pinned release below, so a change to them takes effect with
+# a release and the runner's pin bump, as for the reviews.
+#
+# Two jobs, so no CLI shares a job with the org-variable write token: the
+# npm packages run install scripts. `probe` runs the CLIs with the reviewer
+# credentials and holds no App key; `restore` holds the write token and runs
+# no CLI. The results pass between them as one job output of fixed forms,
+# which `restore` refuses unless every field matches (reviewer_quota_check.py
+# is the rule's home).
+
+on:
+  workflow_call:
+    inputs:
+      probe_all:
+        description: >-
+          Report only: probe Claude and Codex whatever their state, and
+          restore or write nothing.
+        type: boolean
+        default: false
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN:
+        required: false
+      CODEX_ACCESS_TOKEN:
+        required: false
+      GOOGLE_AI_API_KEY:
+        required: false
+      COPILOT_GITHUB_TOKEN:
+        required: false
+      REVIEWER_APP_PRIVATE_KEY:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      results: ${{ steps.probe.outputs.results }}
+    steps:
+      # No App key in this job, so no scripts token (AT-3116): the caller's
+      # github.token reads this repository while it is public, and this
+      # checkout fails if it goes private (test_control_repo_checkout_token.py).
+      # WARNING: ref below is hardcoded to the release that carries
+      # reviewer_quota_check.py; bump it with the other script pins when
+      # cutting a release (the note on the same step in
+      # base-ai-review-single.yml says why it cannot be derived).
+      - name: Checkout ai-dev-pr-review scripts (pinned to release tag)
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          repository: ignite-corp/ai-dev-pr-review
+          ref: v1.31.0
+          path: ai-dev-pr-review
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6.2.0
+        with:
+          python-version-file: ai-dev-pr-review/.github/scripts/.python-version
+
+      - name: Install dependencies
+        run: python -I -m pip --isolated install -r ai-dev-pr-review/.github/scripts/requirements.txt
+
+      # The CLIs the reviews run, at the reviews' versions, so a probe that
+      # succeeds means the review's own path works. `npm ci` from the
+      # committed lockfile checks every package against its sha512, the
+      # native binaries included. Install scripts are not turned off here;
+      # the runner's npm itself holds Claude Code's postinstall (which only
+      # copies the native binary into place) for an allowScripts approval,
+      # and `claude` then runs the same binary through its wrapper (measured
+      # on the pre-merge run, 2026-11-30).
+      - name: Install Codex and Claude Code CLIs
+        working-directory: ai-dev-pr-review/.github/quota-check-cli
+        run: |
+          npm ci --no-audit --no-fund
+          echo "$PWD/node_modules/.bin" >> "$GITHUB_PATH"
+
+      # The download, checksum and checks of 'Install trusted Copilot CLI'
+      # in base-ai-review-single.yml. Copilot is report only, so a failed
+      # install costs its row, not the Claude and Codex probes: the probe is
+      # handed no path then, and reports `cli_missing`.
+      - name: Install Copilot CLI
+        id: copilot_cli
+        continue-on-error: true
+        timeout-minutes: 3
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          INSTALL="${RUNNER_TEMP}/lens-copilot-cli"
+          rm -rf -- "$INSTALL"
+          mkdir -m 700 -- "$INSTALL"
+          curl --fail --silent --show-error --location \
+            --connect-timeout 15 --max-time 120 \
+            --proto '=https' --tlsv1.2 \
+            https://github.com/github/copilot-cli/releases/download/v1.0.105/copilot-linux-x64.tar.gz \
+            --output "$INSTALL/copilot.tar.gz"
+          echo 'aba1f06f27bc0447656647f76e0a4cf58b4b2a341c75ff04a750982b6aeb6bd2  '"$INSTALL/copilot.tar.gz" | sha256sum --check --status
+          tar --extract --gzip --file "$INSTALL/copilot.tar.gz" --directory "$INSTALL"
+          test -f "$INSTALL/copilot"
+          test ! -L "$INSTALL/copilot"
+          chmod 700 "$INSTALL/copilot"
+
+      # The window comes from the vars context (both are created with
+      # visibility all), as read when the run started; the restore job
+      # re-reads it before acting.
+      - name: Probe reviewers
+        id: probe
+        env:
+          PROBE_ALL: ${{ inputs.probe_all }}
+          CLAUDE_FORCE_API: ${{ vars.CLAUDE_FORCE_API }}
+          CLAUDE_FORCE_API_UNTIL: ${{ vars.CLAUDE_FORCE_API_UNTIL }}
+          CODEX_FORCE_API_UNTIL: ${{ vars.CODEX_FORCE_API_UNTIL }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          CODEX_ACCESS_TOKEN: ${{ secrets.CODEX_ACCESS_TOKEN }}
+          GOOGLE_AI_API_KEY: ${{ secrets.GOOGLE_AI_API_KEY }}
+          COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
+          COPILOT_CLI_PATH: ${{ steps.copilot_cli.outcome == 'success' && format('{0}/lens-copilot-cli/copilot', runner.temp) || '' }}
+          CLAUDE_MODEL: ${{ vars.CLAUDE_MODEL || 'claude-sonnet-4-6' }}
+          CODEX_MODEL: ${{ vars.CODEX_MODEL || 'gpt-5.6-luna' }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-4-hydrogen' }}
+        run: python3 ai-dev-pr-review/.github/scripts/reviewer_quota_check.py probe
+
+  restore:
+    needs: probe
+    # A failed probe job still lets a passed window be restored; nothing is
+    # restored on a probe without its results.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Two runs never delete the same window at once: a slow run and the next
+    # hour's queue instead of racing. The group is per repository, so it
+    # cannot serialise against this repository's own claude/codex restore
+    # crons; their re-reads keep that overlap safe until they are retired.
+    concurrency:
+      group: reviewer-quota-check
+      cancel-in-progress: false
+    steps:
+      # The scripts checkout's token (AT-3116): the comment on the steps of
+      # the same names in base-ai-review-prepare.yml, the one home for it.
+      - name: Check reviewer App key present (scripts checkout)
+        id: scripts_key
+        env:
+          REVIEWER_APP_KEY_PRESENT: ${{ secrets.REVIEWER_APP_PRIVATE_KEY != '' }}
+        run: echo "present=${REVIEWER_APP_KEY_PRESENT}" >> "$GITHUB_OUTPUT"
+
+      - name: Mint scripts App token
+        id: scripts_token
+        if: vars.REVIEWER_APP_ID != '' && steps.scripts_key.outputs.present == 'true'
+        continue-on-error: true
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0
+        with:
+          app-id: ${{ vars.REVIEWER_APP_ID }}
+          private-key: ${{ secrets.REVIEWER_APP_PRIVATE_KEY }}
+          owner: ignite-corp
+          repositories: ai-dev-pr-review
+          permission-contents: read
+
+      # WARNING: ref below is hardcoded, as on the probe job's checkout.
+      - name: Checkout ai-dev-pr-review scripts (pinned to release tag)
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          repository: ignite-corp/ai-dev-pr-review
+          ref: v1.31.0
+          path: ai-dev-pr-review
+          fetch-depth: 1
+          token: ${{ steps.scripts_token.outputs.token || github.token }}
+          persist-credentials: false
+
+      # The restore imports the standard library only: no pip install here.
+      - name: Setup Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6.2.0
+        with:
+          python-version-file: ai-dev-pr-review/.github/scripts/.python-version
+
+      # Permission and pin: the comment on 'Mint corp App token (auth
+      # switch)' in base-ai-review-single.yml (AT-3394).
+      - name: Mint corp App token
+        id: token_corp
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0
+        with:
+          app-id: ${{ vars.REVIEWER_APP_ID }}
+          private-key: ${{ secrets.REVIEWER_APP_PRIVATE_KEY }}
+          owner: ignite-corp
+          repositories: ai-dev-pr-review
+          permission-organization-actions-variables: write
+
+      # Exit 2 when the Codex control plane cannot be read or written (the
+      # scheduled restore's behaviour), 1 when Gemini is refused for billing
+      # or the probe results are missing or refused.
+      - name: Restore and report
+        env:
+          GH_TOKEN: ${{ steps.token_corp.outputs.token }}
+          PROBE_ALL: ${{ inputs.probe_all }}
+          PROBE_RESULTS: ${{ needs.probe.outputs.results }}
+        run: python3 ai-dev-pr-review/.github/scripts/reviewer_quota_check.py restore

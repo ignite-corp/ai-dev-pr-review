@@ -112,6 +112,12 @@ version was not independently established by this change.
 - `codex-auth-restore.yml` removes expired state hourly and on manual dispatch.
   Reviewers also ignore expired state immediately, so a delayed cron does not
   prolong the API window. A still-exhausted token can trigger another fallback.
+- `reviewer-quota-check.yml` (AT-3851), once the runner calls it hourly from the
+  release that carries it, probes the access token with one `codex exec` turn
+  while a window is open and restores early on success, through the same
+  re-reads; a failed probe changes nothing. Any future expiry, however far
+  ahead, is cleared by a successful probe: Codex has no manual pin.
+  `reviewer_quota_check.py` is the rule's home.
 
 On repeated events, persistence keeps the earlier of the existing unexpired expiry
 and the new expiry. GitHub's organization
