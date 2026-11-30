@@ -116,6 +116,13 @@ AT-3439 these follow the Codex rules (`codex_review_auth.py`):
   warning and deletes both vars, through the same re-read. A deliberate
   long pin is the manual pin above, `CLAUDE_FORCE_API=true` with no
   `CLAUDE_FORCE_API_UNTIL`, never a far UNTIL.
+- **Early restore on a reset** (AT-3851): `reviewer-quota-check.yml`, a
+  reusable workflow the runner calls hourly, sends one minimal request on
+  `CLAUDE_CODE_OAUTH_TOKEN` while a window is open and restores at once when
+  it succeeds, through the same re-reads. A failed probe changes nothing,
+  and a manual pin is not probed. `reviewer_quota_check.py` is the rule's
+  home. Its scripts come from a pinned release, so it takes effect with the
+  release that carries it and the runner's caller.
 
 Which release carries each part: the review-start check is inline in
 `base-ai-review-single.yml` and the detection runs from the pinned scripts

@@ -496,6 +496,64 @@ def _warn_far_until(existing: int, now: float) -> None:
         )
 
 
+class StateUnreadable(Exception):
+    """An auth org var could not be read; absence (404) is not this."""
+
+
+def _read_state_var(corp_token: str, name: str) -> str | None:
+    status, data = _api(
+        corp_token,
+        "GET",
+        f"/orgs/{_CORP_ORG}/actions/variables/{name}",
+        label=f"org var {name}",
+    )
+    if status == 404:
+        return None
+    if status != 200:
+        raise StateUnreadable(f"GET {name}: HTTP {status}")
+    value = data.get("value")
+    return value if isinstance(value, str) else None
+
+
+def auth_state(corp_token: str) -> tuple[str | None, str | None]:
+    """(CLAUDE_FORCE_API, CLAUDE_FORCE_API_UNTIL) as stored, None when absent.
+
+    Unlike _get_org_var, a failed read raises StateUnreadable, so a state
+    that was never read is not reported as no state.
+    """
+    return _read_state_var(corp_token, _FORCE_API_VAR), _read_state_var(
+        corp_token, _UNTIL_VAR
+    )
+
+
+def forces_api(force: str | None, until: str | None, now: float) -> bool:
+    """Whether a review starting now takes the API key path, as 'Resolve
+    Claude auth path' (base-ai-review-single.yml) decides: FORCE=true, and
+    UNTIL absent (a manual pin) or a future epoch."""
+    if force != "true":
+        return False
+    if until is None:
+        return True
+    epoch = _epoch(until)
+    return epoch is not None and epoch > now
+
+
+def open_window(force: str | None, until: str | None, now: float) -> bool:
+    """An auto-switch window still running: FORCE=true and UNTIL a future
+    epoch within the longest Claude limit window. A manual pin is not one."""
+    epoch = _epoch(until)
+    return (
+        force == "true"
+        and epoch is not None
+        and now < epoch <= now + _MAX_LIMIT_WINDOW_SEC
+    )
+
+
+def is_usage_limit_text(text: str) -> bool:
+    """Whether an error text starts with one of the SDK's usage-limit prefixes."""
+    return _usage_prefix(text) is not None
+
+
 def detect_and_switch(corp_token: str) -> None:
     exec_file = os.environ.get("EXEC_FILE", "")
     if not exec_file or not os.path.isfile(exec_file):
@@ -544,13 +602,33 @@ def detect_and_switch(corp_token: str) -> None:
     )
 
 
-def restore_if_due(corp_token: str) -> None:
+# restore_if_due's outcomes.
+RESTORE_ABSENT = "absent"
+RESTORE_NOT_DUE = "not_due"
+RESTORE_STOPPED = "stopped"
+RESTORE_DONE = "restored"
+
+
+def restore_if_due(corp_token: str, confirmed_until: str | None = None) -> str:
+    """Delete both vars once the window is over, and say what happened:
+    RESTORE_ABSENT (no UNTIL), RESTORE_NOT_DUE, RESTORE_STOPPED (the window
+    changed, or a delete failed) or RESTORE_DONE.
+
+    `confirmed_until` is the UNTIL value a successful subscription probe was
+    run under (reviewer_quota_check.py, AT-3851): the window is treated as
+    over without waiting for its epoch, but only while UNTIL still holds
+    that value, so a window a review renewed after the probe is kept.
+    """
     original = _get_org_var(corp_token, _UNTIL_VAR)
     if original is None:
-        return
+        return RESTORE_ABSENT
     epoch = _epoch(original)
     now = time.time()
-    if epoch is None:
+    if confirmed_until is not None:
+        if original != confirmed_until:
+            _summary("Claude auth restore skipped: the window changed; retry later")
+            return RESTORE_STOPPED
+    elif epoch is None:
         _log(f"{_UNTIL_VAR} is not an epoch, deleting both vars")
     elif epoch - now > _MAX_LIMIT_WINDOW_SEC:
         # No reset time explains it (_plausible_reset), so it is not a
@@ -563,7 +641,7 @@ def restore_if_due(corp_token: str) -> None:
         )
     elif now <= epoch:
         _summary(f"Claude auth restore not due yet (epoch {epoch})")
-        return
+        return RESTORE_NOT_DUE
 
     # Re-read before each delete, as codex_review_auth.restore does
     # (AT-3439): a review that hit the limit again may have renewed the
@@ -571,7 +649,7 @@ def restore_if_due(corp_token: str) -> None:
     # review back on an exhausted subscription.
     if _get_org_var(corp_token, _UNTIL_VAR) != original:
         _summary("Claude auth restore skipped: the window changed; retry later")
-        return
+        return RESTORE_STOPPED
     force_ok = _delete_org_var(corp_token, _FORCE_API_VAR)
     current = _get_org_var(corp_token, _UNTIL_VAR)
     if current != original:
@@ -597,7 +675,7 @@ def restore_if_due(corp_token: str) -> None:
             f"Claude auth restore stopped: the window changed after "
             f"{_FORCE_API_VAR} was deleted; {outcome}"
         )
-        return
+        return RESTORE_STOPPED
     until_ok = _delete_org_var(corp_token, _UNTIL_VAR)
     # A detection that renewed UNTIL just before that delete writes its
     # flag after it, leaving FORCE without UNTIL -- a manual pin nothing
@@ -612,6 +690,7 @@ def restore_if_due(corp_token: str) -> None:
         f"({'ok' if force_ok else 'failed'}) and {_UNTIL_VAR} "
         f"({'ok' if until_ok else 'failed'})"
     )
+    return RESTORE_DONE if force_ok and until_ok else RESTORE_STOPPED
 
 
 def main() -> None:

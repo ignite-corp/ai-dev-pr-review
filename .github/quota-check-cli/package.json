@@ -1,0 +1,9 @@
+{
+  "name": "lens-reviewer-quota-check-cli",
+  "private": true,
+  "description": "The Codex and Claude Code CLIs reviewer-quota-check.yml installs with npm ci (AT-3851).",
+  "dependencies": {
+    "@anthropic-ai/claude-code": "2.1.316",
+    "@openai/codex": "0.166.0"
+  }
+}
