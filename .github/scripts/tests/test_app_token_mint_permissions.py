@@ -85,8 +85,7 @@ def test_the_scan_finds_the_mints() -> None:
     names = {(f, k) for f, k, _ in _MINTS}
     assert ("base-ai-review-aggregate.yml", "reviewer_token") in names
     assert ("base-ai-review-single.yml", "auth_token_corp") in names
-    assert ("claude-auth-restore.yml", "token_corp") in names
-    assert ("codex-auth-restore.yml", "token_corp") in names
+    assert ("reviewer-quota-check.yml", "token_corp") in names
 
 
 @pytest.mark.parametrize("mint", _MINTS, ids=[f"{f}:{k}" for f, k, _ in _MINTS])

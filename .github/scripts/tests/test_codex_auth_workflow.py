@@ -774,22 +774,6 @@ def test_auth_selection_and_actual_approval_presence_shell(
     ]
 
 
-@pytest.mark.parametrize(
-    "filename", ["claude-auth-restore.yml", "codex-auth-restore.yml"]
-)
-def test_restore_auth_tokens_share_control_repository_scope(filename: str) -> None:
-    workflow = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text())
-    mint = next(
-        step
-        for job in workflow["jobs"].values()
-        for step in job["steps"]
-        if step.get("id") == "token_corp"
-    )
-    assert mint["with"]["owner"] == "ignite-corp"
-    assert mint["with"]["repositories"] == "ai-dev-pr-review"
-    assert mint["with"]["private-key"] == "${{ secrets.REVIEWER_APP_PRIVATE_KEY }}"
-
-
 # --- AT-3714: the quota chain ends in exclusion, never in a guessed one -----
 
 _QUOTA_CODE = "included_quota_unavailable"

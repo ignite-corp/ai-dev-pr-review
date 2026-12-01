@@ -143,9 +143,8 @@ for the relay's credential.
 
 **Review pipeline -- `ignite-ai-review-approver` (app_id=4196135).**
 - Used by `base-ai-review-aggregate.yml` for PR reviews, and by the Claude
-  and Codex auth-control steps in `base-ai-review-single.yml` plus the auth
-  restore workflows and `reviewer-quota-check.yml` (AT-3851) for ignite-corp
-  auth org variables.
+  and Codex auth-control steps in `base-ai-review-single.yml` plus
+  `reviewer-quota-check.yml` (AT-3851) for ignite-corp auth org variables.
 - Org var `REVIEWER_APP_ID` (visibility=all) identifies the App; org secret
   `REVIEWER_APP_PRIVATE_KEY` (visibility=selected, including this repo) supplies
   its key. The orchestrator accepts an

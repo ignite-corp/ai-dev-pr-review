@@ -597,7 +597,7 @@ jobs:
 
       # The expiry is authoritative at review start (AT-3439): once
       # CLAUDE_FORCE_API_UNTIL has passed, this review uses OAuth without
-      # waiting for the hourly claude-auth-restore cron to delete the vars.
+      # waiting for the hourly reviewer quota check to delete the vars.
       # CLAUDE_FORCE_API=true with no UNTIL still forces the API path -- an
       # operator's manual pin. An UNTIL that is not an epoch counts as
       # expired, as the restore deletes it. Inline here, not a pinned
@@ -860,9 +860,10 @@ jobs:
       # When the review hits a subscription (OAuth) usage-limit error, set
       # the ignite-corp org vars CLAUDE_FORCE_API=true and
       # CLAUDE_FORCE_API_UNTIL=<reset epoch> so subsequent reviews use the
-      # billed ANTHROPIC_API_KEY path; claude-auth-restore.yml (hourly cron
-      # in the base repo) deletes both vars once the epoch passes, reverting
-      # to the subscription. Fail-safe: skipped silently when the App key is
+      # billed ANTHROPIC_API_KEY path; the runner's hourly reviewer quota
+      # check (reviewer-quota-check.yml, AT-3851) deletes both vars once the
+      # epoch passes, or earlier once a probe of the subscription succeeds,
+      # reverting to the subscription. Fail-safe: skipped silently when the App key is
       # not forwarded, and the script itself never fails the review job.
       # Secrets cannot be read in an `if:` condition, so the key's presence
       # is surfaced via a boolean output, never a raw key in a shell env.

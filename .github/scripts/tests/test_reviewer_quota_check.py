@@ -1138,3 +1138,14 @@ def test_scripts_checkout_is_pinned_to_a_release_tag(job):
     checkout = _step(job, "Checkout ai-dev-pr-review scripts (pinned to release tag)")
     assert checkout["with"]["repository"] == "ignite-corp/ai-dev-pr-review"
     assert str(checkout["with"]["ref"]).startswith("v1.")
+
+
+def test_the_quota_check_is_the_only_restore():
+    # AT-3851 folds the hourly claude/codex restores into this check, so no
+    # workflow here runs a restore of its own.
+    for path in sorted(WORKFLOWS.glob("*.y*ml")):
+        text = path.read_text()
+        assert "restore-if-due" not in text, path.name
+        assert "codex_review_auth.py restore" not in text, path.name
+    assert not (WORKFLOWS / "claude-auth-restore.yml").exists()
+    assert not (WORKFLOWS / "codex-auth-restore.yml").exists()

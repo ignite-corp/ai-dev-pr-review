@@ -140,10 +140,11 @@ jobs:
           # endpoint validates a Claude Code OAuth token outside the Claude
           # Code CLI (the Bearer + anthropic-beta shape is undocumented, so a
           # healthy token cannot be assumed to return 200) -- a curl probe
-          # would be a false-alarm source. The OAuth path is managed by
-          # claude-auth-restore.yml (usage-limit auto-switch to the probed
-          # ANTHROPIC_API_KEY); a dead OAuth token additionally surfaces via
-          # the reviewer error-streak check in the health job below.
+          # would be a false-alarm source. The OAuth path is managed by the
+          # usage-limit auto-switch to the probed ANTHROPIC_API_KEY, which
+          # the runner's hourly reviewer quota check restores (AT-3851); a
+          # dead OAuth token additionally surfaces via the reviewer
+          # error-streak check in the health job below.
 
           flagged=0
           if [ "${#flagged_lines[@]}" -gt 0 ]; then

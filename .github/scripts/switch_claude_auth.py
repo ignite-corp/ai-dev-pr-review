@@ -13,13 +13,14 @@ empty-secret toggle):
 
 - CLAUDE_FORCE_API: 'true' forces the billed API path (the caller reads it
   and passes force_api to the composite).
-- CLAUDE_FORCE_API_UNTIL: reset epoch (seconds). The cron restores the
-  subscription once this epoch has passed, and the review step that reads
-  CLAUDE_FORCE_API ignores it once this epoch has passed, without waiting
-  for the cron (AT-3439). CLAUDE_FORCE_API=true with no UNTIL still forces
-  the API path: that is an operator's manual pin.
+- CLAUDE_FORCE_API_UNTIL: reset epoch (seconds). The hourly restore
+  (restore_if_due, below) restores the subscription once this epoch has
+  passed, and the review step that reads CLAUDE_FORCE_API ignores it once
+  this epoch has passed, without waiting for the restore (AT-3439).
+  CLAUDE_FORCE_API=true with no UNTIL still forces the API path: that is an
+  operator's manual pin.
 
-Three modes:
+Two CLI modes and one library function:
 
 - classify <oauth|api> (AT-3714): read the execution file of one attempt
   (env EXEC_FILE) and write limited=true|false to GITHUB_OUTPUT. It calls
@@ -38,8 +39,9 @@ Three modes:
   min(existing, new), so a window never outlives the earliest reset seen;
   an expired one or one that is not an epoch is replaced (AT-3439). Every outcome is
   logged, including no file and no match.
-- restore-if-due: if CLAUDE_FORCE_API_UNTIL exists and has passed, delete
-  both CLAUDE_FORCE_API and CLAUDE_FORCE_API_UNTIL (delete = revert to the
+- restore_if_due (a function; reviewer_quota_check.py calls it hourly,
+  AT-3851): if CLAUDE_FORCE_API_UNTIL exists and has passed, delete both
+  CLAUDE_FORCE_API and CLAUDE_FORCE_API_UNTIL (delete = revert to the
   subscription; there is no default value to restore, unlike the model axis).
   UNTIL is re-read before each delete, so a window a review renewed in the
   meantime is not wiped (AT-3439).
@@ -54,7 +56,7 @@ FAIL-SAFE: any API error is logged to stderr and the script exits 0 -- it
 must never fail the review job. Set DRY_RUN=true to log intended writes
 without calling the API.
 
-Usage: python3 switch_claude_auth.py <detect-and-switch|restore-if-due>
+Usage: python3 switch_claude_auth.py detect-and-switch
        python3 switch_claude_auth.py classify <oauth|api>
 """
 
@@ -701,12 +703,9 @@ def main() -> None:
         except Exception as e:  # noqa: BLE001 -- fail-safe by design
             _log(f"Claude attempt classify failed (ignored): {type(e).__name__}")
         return
-    if len(sys.argv) != 2 or sys.argv[1] not in (
-        "detect-and-switch",
-        "restore-if-due",
-    ):
+    if len(sys.argv) != 2 or sys.argv[1] != "detect-and-switch":
         print(
-            f"Usage: {sys.argv[0]} <detect-and-switch|restore-if-due|classify oauth|classify api>",
+            f"Usage: {sys.argv[0]} <detect-and-switch|classify oauth|classify api>",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -718,10 +717,7 @@ def main() -> None:
 
     # FAIL-SAFE: never fail the calling job on unexpected errors.
     try:
-        if sys.argv[1] == "detect-and-switch":
-            detect_and_switch(corp_token)
-        else:
-            restore_if_due(corp_token)
+        detect_and_switch(corp_token)
     except Exception as e:  # noqa: BLE001 -- fail-safe by design
         _log(f"Auth switch failed (ignored): {e}")
 

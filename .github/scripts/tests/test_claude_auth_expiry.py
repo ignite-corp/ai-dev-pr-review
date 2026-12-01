@@ -1,6 +1,6 @@
 """The Claude review honours an expired CLAUDE_FORCE_API_UNTIL at start (AT-3439).
 
-The hourly claude-auth-restore cron is not the only way back to OAuth: the
+The hourly reviewer quota check is not the only way back to OAuth: the
 step that resolves force_api treats an UNTIL in the past as no force, so the
 first review after the reset uses the subscription. CLAUDE_FORCE_API=true
 with no UNTIL still forces the API path, as an operator's manual pin.
