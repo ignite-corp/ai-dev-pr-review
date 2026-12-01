@@ -215,7 +215,7 @@ def test_detect_until_patch_falls_back_to_post_on_404(monkeypatch, tmp_path):
     ) in api.calls
 
 
-# --- restore-if-due ---
+# --- restore_if_due ---
 
 
 def _run_restore(monkeypatch, api: FakeApi) -> None:
@@ -516,8 +516,21 @@ def test_missing_token_is_noop(monkeypatch):
     api = FakeApi()
     monkeypatch.setattr(sca.urllib.request, "urlopen", api)
     monkeypatch.delenv("GH_TOKEN", raising=False)
-    monkeypatch.setattr(sys, "argv", ["switch_claude_auth.py", "restore-if-due"])
+    monkeypatch.setattr(sys, "argv", ["switch_claude_auth.py", "detect-and-switch"])
     sca.main()
+    assert api.calls == []
+
+
+def test_restore_is_not_a_command(monkeypatch):
+    # The hourly restore is reviewer_quota_check.py's (AT-3851); the cron that
+    # ran `restore-if-due` is retired, so nothing restores outside it.
+    api = FakeApi()
+    monkeypatch.setattr(sca.urllib.request, "urlopen", api)
+    monkeypatch.setenv("GH_TOKEN", "corp-token")
+    monkeypatch.setattr(sys, "argv", ["switch_claude_auth.py", "restore-if-due"])
+    with pytest.raises(SystemExit) as exit_info:
+        sca.main()
+    assert exit_info.value.code == 1
     assert api.calls == []
 
 

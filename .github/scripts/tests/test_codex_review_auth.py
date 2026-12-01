@@ -578,7 +578,7 @@ def test_switch_creates_only_central_coded_variables(
 
 @pytest.mark.parametrize(
     ("mode", "annotation"),
-    [("prepare", "error"), ("persist", "warning"), ("restore", "warning")],
+    [("prepare", "error"), ("persist", "warning")],
 )
 def test_fatal_prepare_is_an_error_but_control_plane_jobs_keep_warning_annotations(
     tmp_path: Path,
@@ -655,3 +655,16 @@ def test_only_an_absent_key_is_no_api_path(
 def test_the_api_quota_mode_has_its_own_exit_contract() -> None:
     assert auth.API_QUOTA == 0
     assert auth.NOT_API_QUOTA not in (auth.API_QUOTA, auth.NO_RETRY)
+
+
+def test_restore_is_not_a_mode(tmp_path: Path) -> None:
+    # The hourly restore is reviewer_quota_check.py's (AT-3851).
+    result = subprocess.run(
+        [sys.executable, str(Path(auth.__file__)), "restore"],
+        env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)},
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 2
+    assert "invalid choice: 'restore'" in result.stderr

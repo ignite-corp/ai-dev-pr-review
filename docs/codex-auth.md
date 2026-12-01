@@ -109,15 +109,18 @@ version was not independently established by this change.
   rounded up, and the CLI runs in UTC. If no reliable future reset time is
   available, try the access token again after **five hours**. This is a probe
   interval, not a claim that the workspace quota resets every five hours.
-- `codex-auth-restore.yml` removes expired state hourly and on manual dispatch.
-  Reviewers also ignore expired state immediately, so a delayed cron does not
-  prolong the API window. A still-exhausted token can trigger another fallback.
-- `reviewer-quota-check.yml` (AT-3851), once the runner calls it hourly from the
-  release that carries it, probes the access token with one `codex exec` turn
-  while a window is open and restores early on success, through the same
-  re-reads; a failed probe changes nothing. Any future expiry, however far
-  ahead, is cleared by a successful probe: Codex has no manual pin.
-  `reviewer_quota_check.py` is the rule's home.
+- `reviewer-quota-check.yml` (AT-3851), which the runner's `quota-check.yml`
+  (ai-dev-pr-review-runner#34, merged as `b9a01a5` on 2026-11-30, pinning
+  v1.31.0) calls hourly and on manual dispatch, is the only restore; it
+  replaced the `codex-auth-restore.yml` cron. It removes expired state, and
+  while a window is open it probes the access token with one `codex exec`
+  turn and restores early on success, through the same re-reads; a failed
+  probe changes nothing. Any future expiry, however far ahead, is cleared by
+  a successful probe: Codex has no manual pin. `reviewer_quota_check.py` is
+  the rule's home.
+- Reviewers also ignore expired state immediately, so a delayed restore does
+  not prolong the API window. A still-exhausted token can trigger another
+  fallback.
 
 On repeated events, persistence keeps the earlier of the existing unexpired expiry
 and the new expiry. GitHub's organization

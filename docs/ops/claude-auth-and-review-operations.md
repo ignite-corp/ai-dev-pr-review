@@ -100,13 +100,13 @@ AT-3439 these follow the Codex rules (`codex_review_auth.py`):
   `base-ai-review-single.yml` passes `force_api=false` once
   `CLAUDE_FORCE_API_UNTIL` has passed (or is not an epoch), so the first
   review after the reset uses OAuth without waiting for the hourly
-  `claude-auth-restore.yml` cron.
+  restore.
 - **Manual pin**: `CLAUDE_FORCE_API=true` with no `CLAUDE_FORCE_API_UNTIL`
-  keeps forcing the API path, and the cron leaves it alone. Delete the var to
+  keeps forcing the API path, and the restore leaves it alone. Delete the var to
   undo it. The automation does not leave this state behind: detection leaves
   `CLAUDE_FORCE_API` unchanged when it cannot write `CLAUDE_FORCE_API_UNTIL`,
   and the restore clears a flag a detection re-set while it was deleting.
-- **Restore re-reads**: the cron re-reads `CLAUDE_FORCE_API_UNTIL` before
+- **Restore re-reads**: the restore re-reads `CLAUDE_FORCE_API_UNTIL` before
   each delete and stops if a review renewed the window in the meantime,
   putting `CLAUDE_FORCE_API` back when the renewed window is in the future.
 - **Far value is cleared** (AT-3469): no Claude limit window is longer than
@@ -116,19 +116,22 @@ AT-3439 these follow the Codex rules (`codex_review_auth.py`):
   warning and deletes both vars, through the same re-read. A deliberate
   long pin is the manual pin above, `CLAUDE_FORCE_API=true` with no
   `CLAUDE_FORCE_API_UNTIL`, never a far UNTIL.
-- **Early restore on a reset** (AT-3851): `reviewer-quota-check.yml`, a
-  reusable workflow the runner calls hourly, sends one minimal request on
-  `CLAUDE_CODE_OAUTH_TOKEN` while a window is open and restores at once when
-  it succeeds, through the same re-reads. A failed probe changes nothing,
-  and a manual pin is not probed. `reviewer_quota_check.py` is the rule's
-  home. Its scripts come from a pinned release, so it takes effect with the
-  release that carries it and the runner's caller.
+- **The hourly restore and early restore on a reset** (AT-3851):
+  `reviewer-quota-check.yml`, a reusable workflow that the runner's
+  `quota-check.yml` (ai-dev-pr-review-runner#34, merged as `b9a01a5` on
+  2026-11-30, pinning v1.31.0) calls hourly, is the only restore; it
+  replaced the `claude-auth-restore.yml` cron. A window that has passed is restored
+  without a probe. While a window is open it sends one minimal request on
+  `CLAUDE_CODE_OAUTH_TOKEN` and restores at once when it succeeds, through
+  the same re-reads. A failed probe changes nothing, and a manual pin is not
+  probed. `reviewer_quota_check.py` is the rule's home.
 
 Which release carries each part: the review-start check is inline in
 `base-ai-review-single.yml` and the detection runs from the pinned scripts
-checkout, so both reach consumers with the release that carries them; the
-cron runs from this repository's default branch, so the restore re-read
-and the far-value clearing apply on merge.
+checkout, so both reach consumers with the release that carries them. The
+restore runs from the scripts pinned in `reviewer-quota-check.yml`, so a
+change to the restore re-read or the far-value clearing applies with a
+release and the runner's pin bump.
 
 ## Model selection
 

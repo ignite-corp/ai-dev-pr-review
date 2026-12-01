@@ -2,8 +2,10 @@
 """Prefer workspace Codex auth, retry quota failures once, and restore it (AT-3117).
 
 Credentials and retry metadata live inside ~/.codex, which the review permissions
-profile denies to model tools. Only prepare/persist/restore receive secrets; retry
+profile denies to model tools. Only prepare/persist receive secrets; retry
 runs with stored auth and stdout-only JSONL events captured by the trusted host.
+restore() is a library function that reviewer_quota_check.py calls hourly
+(AT-3851), not a CLI mode.
 """
 
 from __future__ import annotations
@@ -393,7 +395,6 @@ def main() -> int:
             "prepare",
             "retry",
             "persist",
-            "restore",
             "api-quota",
             "api-key-absent",
         ],
@@ -434,11 +435,7 @@ def main() -> int:
                 )
             persist(store, int(json.loads(marker.read_text())["until"]), now)
         else:
-            if not store:
-                raise ControlPlaneError(
-                    "Cannot restore Codex auth: no control-plane token"
-                )
-            restore(store, now)
+            raise AssertionError(f"no branch for mode {args.mode}")
     except (ControlPlaneError, OSError, ValueError) as error:
         annotation = "error" if args.mode == "prepare" else "warning"
         print(f"::{annotation}::{error}", file=sys.stderr)

@@ -142,9 +142,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # Two runs never delete the same window at once: a slow run and the next
-    # hour's queue instead of racing. The group is per repository, so it
-    # cannot serialise against this repository's own claude/codex restore
-    # crons; their re-reads keep that overlap safe until they are retired.
+    # hour's queue instead of racing. It is the only hourly restore: the
+    # claude/codex restore crons it replaced are retired (AT-3851).
     concurrency:
       group: reviewer-quota-check
       cancel-in-progress: false
