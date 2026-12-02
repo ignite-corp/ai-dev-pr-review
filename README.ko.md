@@ -328,6 +328,8 @@ jobs:
 
 값은 워크플로를 실행하는 레포에서 읽힙니다. 러너 경로([automatic dispatch](https://github.com/ignite-corp/ai-dev-pr-review-runner#automatic-dispatch))에서는 그 레포가 `ignite-corp/ai-dev-pr-review-runner`이므로, 값은 러너 레포와 그 `ignite-corp` 조직 변수에서 오고 대상 레포에서는 오지 않습니다: 대상 레포는 자기 `PR_SIZE_LIMIT`을 설정할 수 없습니다.
 
+필수 상태 체크도 이 경로에서는 다릅니다. 직접 호출 레포의 ruleset은 자기 aggregate 잡인 `<job> / aggregate / Aggregate & Verdict`를 요구합니다. 러너 대상에는 그런 잡이 없습니다: 러너의 리뷰어 App이 PR head에 `AI Code Review` 체크 런을 만들고([Target check lifecycle](https://github.com/ignite-corp/ai-dev-pr-review-runner#target-check-lifecycle)), 대상의 ruleset은 그 컨텍스트를 요구합니다. 한 경로에서 다른 경로로 옮기면 필수 체크가 바뀝니다: [MIGRATION.md](MIGRATION.md#moving-a-direct-caller-to-the-runner-at-3734)를 보세요.
+
 | 변수 | 기본값 | 영향 |
 |---|---|---|
 | `PR_SIZE_LIMIT` | `3000` | 추가+삭제 라인이 이 값을 초과하면 리뷰 건너뜀. base와 head 커밋 양쪽에서 `.github/lens-ignore`가 제외하는 파일의 라인은 세지 않음([리뷰에서 경로 제외하기](#리뷰에서-경로-제외하기-githublens-ignore) 참고). PR에 코멘트하고 `skip=true` 반환. `PR_SIZE_LIMIT_ADDITIONS`나 `PR_SIZE_LIMIT_DELETIONS`가 설정되면 이 합산 검사는 빠지고, `PR_SIZE_LIMIT`은 자기 변수가 설정되지 않은 축의 한도로만 쓰입니다. |

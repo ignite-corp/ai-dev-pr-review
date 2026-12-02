@@ -7,6 +7,8 @@
 #      same shape, identical explicit-secret block. `secrets: inherit`
 #      does NOT work cross-org. ignite-pilot-org repos use neither variant:
 #      the runner reviews them (README.md, "Cross-org usage").
+#   An ignite-corp repo can be reviewed by the runner instead of this file,
+#   too: MIGRATION.md, "Moving a direct caller to the runner (AT-3734)".
 #
 # Pick ONE variant and delete the other before committing.
 # Both pin to @v1 (floating major tag) -- DO NOT use @main in production.
