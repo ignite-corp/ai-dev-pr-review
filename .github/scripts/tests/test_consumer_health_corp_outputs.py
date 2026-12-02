@@ -129,6 +129,11 @@ EXAMPLE_PROMPT_DIR = "examples/prompts"
 RUNNER_PROMPT_DIR = "default-prompts"
 PROMPT_FILES = ("code-review-system.md", "code-review-checklist.md")
 RUNNER_WORKFLOW = ".github/workflows/review.yml"
+RUNNER_TARGET_LIST = ".github/review-targets.txt"
+# A made-up list with no ignite-corp record, so no consumer in these tests is
+# a runner target unless a test says so. Not the runner's list, which is
+# private.
+DEFAULT_RUNNER_TARGETS = "example-org/* .github/prompts\nother-org/x .prompts\n"
 LATEST_RELEASE = "v1.15.1"
 # A fixture value meaning "the fetch fails with something other than 404".
 FETCH_FAILS = object()
@@ -137,6 +142,7 @@ FETCH_FAILS = object()
 FAILS_AFTER_FIRST = object()
 RUN_SHA = "0" * 40
 PROMPT_GUIDANCE = REPO_ROOT / ".github" / "scripts" / "prompt_guidance.py"
+RUNNER_TARGETS = REPO_ROOT / ".github" / "scripts" / "runner_targets.py"
 
 
 def _runner_workflow(ref: str) -> str:
@@ -155,6 +161,7 @@ def _default_prompt_fixtures() -> dict[str, str]:
         fixtures[f"{HEAD_ROOT}/{EXAMPLE_PROMPT_DIR}/{name}"] = text
         fixtures[f"{HEAD_ROOT}/{RUNNER_PROMPT_DIR}/{name}"] = text
     fixtures[f"{HEAD_ROOT}/{RUNNER_WORKFLOW}"] = _runner_workflow(LATEST_RELEASE)
+    fixtures[f"{HEAD_ROOT}/{RUNNER_TARGET_LIST}"] = DEFAULT_RUNNER_TARGETS
     fixtures[f"{REF_ROOT}/.github/scripts/review_prompt.md"] = (
         REPO_ROOT / ".github/scripts/review_prompt.md"
     ).read_text(encoding="utf-8")
@@ -199,6 +206,7 @@ def run_health_tail(
     prompts: dict[str, object] | None = None,
     consumers: tuple[str, ...] = (BASE_REPO,),
     prompt_guidance: Path = PROMPT_GUIDANCE,
+    runner_targets: Path = RUNNER_TARGETS,
     required_secrets: tuple[str, ...] = (),
     secrets: dict[str, object] | None = None,
     runner_runs: object = None,
@@ -370,6 +378,8 @@ def run_health_tail(
             "RUNNER_REPO=ignite-corp/ai-dev-pr-review-runner",
             f"RUNNER_PROMPT_DIR={RUNNER_PROMPT_DIR}",
             f"RUNNER_WORKFLOW={RUNNER_WORKFLOW}",
+            f"RUNNER_TARGET_LIST={RUNNER_TARGET_LIST}",
+            f"RUNNER_TARGETS={runner_targets}",
             f"PIN_FRESHNESS={REPO_ROOT / '.github' / 'scripts' / 'pin_freshness.py'}",
             f"RELEASE_TAGS={release_tags}",
             f"RUN_HEALTH={REPO_ROOT / '.github' / 'scripts' / 'review_run_health.py'}",
@@ -693,7 +703,7 @@ class TestPromptGuidanceCheck:
         assert code == 0
         assert "[WARN] could not read the runner default prompts" in log
         assert (
-            "::notice::runner default prompts, review pin or review runs could not be fetched"
+            "::notice::runner default prompts, target list, review pin or review runs could not be fetched"
             in log
         )
         assert "recovery not confirmed" not in log
@@ -710,7 +720,8 @@ class TestPromptGuidanceCheck:
         assert "Consumer 1/1: OK" in log
         assert "[FLAG] runner .github/workflows/review.yml:" in log
         assert (
-            "::error::Runner default prompts, review pin or review runs flagged" in log
+            "::error::Runner default prompts, target list, review pin or review runs flagged"
+            in log
         )
 
     def test_an_unreadable_runner_workflow_is_a_notice(self, tmp_path: Path) -> None:
@@ -723,7 +734,7 @@ class TestPromptGuidanceCheck:
         assert code == 0
         assert "[WARN] could not read the runner's .github/workflows/review.yml" in log
         assert (
-            "::notice::runner default prompts, review pin or review runs could not be fetched"
+            "::notice::runner default prompts, target list, review pin or review runs could not be fetched"
             in log
         )
 
@@ -1219,7 +1230,8 @@ class TestRunnerReviewRuns:
         assert "[FLAG] runner review runs: 6/6 recent review runs failed" in log
         assert f"most common: Start target check / {_SETUP_PYTHON}" in log
         assert (
-            "::error::Runner default prompts, review pin or review runs flagged" in log
+            "::error::Runner default prompts, target list, review pin or review runs flagged"
+            in log
         )
         assert "One or more consumers flagged" not in log
         assert str(_RUN_ID_BASE) not in log
@@ -1288,7 +1300,7 @@ class TestRunnerReviewRuns:
         assert code == 0
         assert "[WARN] could not read the runner's review runs" in log
         assert (
-            "::notice::runner default prompts, review pin or review runs could not be fetched"
+            "::notice::runner default prompts, target list, review pin or review runs could not be fetched"
             in log
         )
 
@@ -1470,6 +1482,300 @@ class TestConsumerRecentRuns:
         assert code == 0
         assert "recent review runs could not be read or classified" in log
         assert _CONSUMER_FLAG not in log
+
+
+# A consumer name no log line may carry: the runner list is private, and
+# which repository it covers must not reach this public repo's logs.
+_PILOT = "secret-pilot-name"
+_PILOT_RECORD = f"ignite-corp/{_PILOT}"
+_TARGET_LIST = f"{HEAD_ROOT}/{RUNNER_TARGET_LIST}"
+_CONSUMER_WF = f"{HEAD_ROOT}/.github/workflows/review-ai.yml"
+_RUNNER_TARGET_NOTE = "runner target: workflow, pin and secret checks skipped"
+_RUNNER_DEFAULTS = "readable (runner default prompts in use)"
+_LIST_ROW = f"| ignite-corp/ai-dev-pr-review-runner `{RUNNER_TARGET_LIST}` | {{}} |"
+
+
+def _prompts_in(directory: str) -> dict[str, object]:
+    return {
+        f"{HEAD_ROOT}/{directory}/{name}": (
+            REPO_ROOT / EXAMPLE_PROMPT_DIR / name
+        ).read_text(encoding="utf-8")
+        for name in PROMPT_FILES
+    }
+
+
+def _lacking_matcher(tmp_path: Path) -> Path:
+    """A matcher that reports one missing item for any consumer pair and
+    runs the real module for the positive control."""
+    stub = tmp_path / "lacking_prompt_guidance.py"
+    stub.write_text(
+        "import runpy, sys\n"
+        "if '--control' not in sys.argv[1:]:\n"
+        "    print('some-item')\n"
+        "    sys.exit(1)\n"
+        f"sys.argv[0] = {str(PROMPT_GUIDANCE)!r}\n"
+        f"runpy.run_path({str(PROMPT_GUIDANCE)!r}, run_name='__main__')\n",
+        encoding="utf-8",
+    )
+    return stub
+
+
+@requires_jq
+class TestRunnerTargets:
+    """A consumer the runner reviews has no review workflow on purpose
+    (AT-3980). Checks 1-3 judge a direct caller's own workflow, pin and
+    secrets, so they are skipped for it; the runner entry judges the pin and
+    runs that review it instead."""
+
+    def _run(
+        self,
+        tmp_path: Path,
+        target_list: object = f"{_PILOT_RECORD} .github/prompts\n",
+        prompts: dict[str, object] | None = None,
+        **kwargs: Any,
+    ) -> tuple[int, str]:
+        fixtures: dict[str, object] = {
+            _TARGET_LIST: target_list,
+            **_prompts_in(".github/prompts"),
+            **(prompts or {}),
+        }
+        options: dict[str, Any] = {
+            # Checks 1 and 3 would each report this consumer if they ran:
+            # the run listing fails, and no secret reaches it.
+            "required_secrets": ("OPENAI_API_KEY",),
+            "consumer_runs": FETCH_FAILS,
+            **kwargs,
+        }
+        code, log = run_health_tail(
+            CONSUMER_HEALTH,
+            tmp_path,
+            gh_stdout=_healthy_verdicts(),
+            consumers=(_PILOT,),
+            prompts=fixtures,
+            **options,
+        )
+        assert _PILOT not in log
+        assert _PILOT not in (tmp_path / "summary.md").read_text(encoding="utf-8")
+        return code, log
+
+    def test_a_runner_target_skips_checks_1_to_3_and_is_ok(
+        self, tmp_path: Path
+    ) -> None:
+        code, log = self._run(tmp_path)
+        assert code == 0, log
+        assert f"entry 1/1: {_RUNNER_TARGET_NOTE}" in log
+        assert "no review workflow found" not in log
+        assert "[FLAG]" not in log
+        assert "[WARN]" not in log
+        assert "OPENAI_API_KEY" not in log
+        assert "prompt availability: readable" in log
+        assert "Consumer 1/1: OK" in log
+        summary = (tmp_path / "summary.md").read_text(encoding="utf-8")
+        assert "| 1/1 | readable |" in summary.splitlines()
+        assert _LIST_ROW.format("readable") in summary.splitlines()
+
+    def test_a_wildcard_record_with_dot_prompts_reads_that_directory(
+        self, tmp_path: Path
+    ) -> None:
+        code, log = self._run(
+            tmp_path,
+            target_list="IGNITE-CORP/* .prompts\n",
+            prompts={
+                **{f"{HEAD_ROOT}/.github/prompts/{n}": None for n in PROMPT_FILES},
+                **_prompts_in(".prompts"),
+            },
+        )
+        assert code == 0, log
+        assert "prompt availability: readable" in log
+        assert _RUNNER_DEFAULTS not in log
+
+    def test_a_consumer_neither_calling_nor_listed_still_flags(
+        self, tmp_path: Path
+    ) -> None:
+        code, log = self._run(tmp_path, target_list=DEFAULT_RUNNER_TARGETS)
+        assert code == 1, log
+        assert "[FLAG] entry 1/1: no review workflow found" in log
+        assert _RUNNER_TARGET_NOTE not in log
+
+    def test_both_paths_is_a_notice_and_checked_as_a_direct_caller(
+        self, tmp_path: Path
+    ) -> None:
+        code, log = self._run(
+            tmp_path,
+            prompts={_CONSUMER_WF: _runner_workflow(LATEST_RELEASE)},
+            required_secrets=(),
+            consumer_runs=None,
+        )
+        assert code == 0, log
+        assert (
+            "::notice::entry 1/1: a review workflow and a runner record both "
+            "cover it (migration in progress); checked as a direct caller"
+        ) in log
+        assert "workflow=review-ai.yml" in log
+        assert "pin freshness:" in log
+        assert _RUNNER_TARGET_NOTE not in log
+        assert "Consumer 1/1: OK" in log
+
+    def test_an_unreadable_list_leaves_a_workflowless_entry_not_evaluated(
+        self, tmp_path: Path
+    ) -> None:
+        code, log = self._run(tmp_path, target_list=FETCH_FAILS)
+        assert code == 0, log
+        assert "no review workflow found" not in log
+        assert (
+            "[WARN] entry 1/1: no review workflow, and the runner target list "
+            "was not read -- not evaluated this run"
+        ) in log
+        assert "Consumer 1/1: not evaluated" in log
+        assert NOT_EVALUATED_NOTICE in log
+        assert "[WARN] could not read the runner target list" in log
+        assert (
+            "::notice::runner default prompts, target list, review pin or review runs could not be fetched"
+            in log
+        )
+        summary = (tmp_path / "summary.md").read_text(encoding="utf-8")
+        assert "| 1/1 | not evaluated (runner target list not read) |" in summary
+        assert _LIST_ROW.format("not evaluated") in summary.splitlines()
+
+    @pytest.mark.parametrize(
+        "target_list",
+        [f"{_PILOT_RECORD} .github/prompts extra\n", None],
+        ids=["malformed", "absent"],
+    )
+    def test_a_list_the_runner_refuses_flags_the_runner_not_the_consumer(
+        self, tmp_path: Path, target_list: str | None
+    ) -> None:
+        code, log = self._run(tmp_path, target_list=target_list)
+        assert code == 1, log
+        assert (
+            "[FLAG] runner target list is absent or malformed -- the runner "
+            "refuses every dispatch"
+        ) in log
+        assert (
+            "::error::Runner default prompts, target list, review pin or review runs flagged"
+            in log
+        )
+        assert "::error::One or more consumers flagged" not in log
+        assert "no review workflow found" not in log
+        assert (
+            "[WARN] entry 1/1: no review workflow, and the runner target list "
+            "is refused -- not evaluated this run"
+        ) in log
+        assert "Consumer 1/1: not evaluated" in log
+        assert "extra" not in log
+        summary = (tmp_path / "summary.md").read_text(encoding="utf-8")
+        assert "| 1/1 | not evaluated (runner target list refused) |" in summary
+        assert _LIST_ROW.format("FLAG: absent or malformed") in summary.splitlines()
+
+    @pytest.mark.parametrize("name", PROMPT_FILES)
+    def test_a_missing_runner_target_prompt_is_the_runner_default(
+        self, tmp_path: Path, name: str
+    ) -> None:
+        code, log = self._run(
+            tmp_path, prompts={f"{HEAD_ROOT}/.github/prompts/{name}": None}
+        )
+        assert code == 0, log
+        assert f"prompt availability: {_RUNNER_DEFAULTS}" in log
+        assert "no reviewer prompt at" not in log
+        assert "Consumer 1/1: OK" in log
+        assert "recovery not confirmed" not in log
+        summary = (tmp_path / "summary.md").read_text(encoding="utf-8")
+        assert f"| 1/1 | {_RUNNER_DEFAULTS} |" in summary.splitlines()
+
+    def test_an_incomplete_runner_target_prompt_still_flags(
+        self, tmp_path: Path
+    ) -> None:
+        code, log = self._run(tmp_path, prompt_guidance=_lacking_matcher(tmp_path))
+        assert code == 1, log
+        assert "[FLAG] entry 1/1: reviewer prompt lacks: some-item" in log
+
+    def test_an_unread_runner_target_prompt_is_not_evaluated(
+        self, tmp_path: Path
+    ) -> None:
+        code, log = self._run(
+            tmp_path,
+            prompts={f"{HEAD_ROOT}/.github/prompts/code-review-system.md": FETCH_FAILS},
+        )
+        assert code == 0, log
+        assert "[WARN] entry 1/1: could not read the reviewer prompt" in log
+        assert "Consumer 1/1: not evaluated" in log
+        assert NOT_EVALUATED_NOTICE in log
+
+    @pytest.mark.parametrize(
+        "checklist", ["", FETCH_FAILS], ids=["empty-checklist", "checklist-unread"]
+    )
+    def test_a_missing_system_prompt_does_not_hide_the_checklist(
+        self, tmp_path: Path, checklist: object
+    ) -> None:
+        """The runner falls back file by file, so an absent system prompt
+        says nothing about the checklist: an empty one fails prepare, and an
+        unread one proves nothing (PR #332 round 1, codex)."""
+        code, log = self._run(
+            tmp_path,
+            prompts={
+                f"{HEAD_ROOT}/.github/prompts/code-review-system.md": None,
+                f"{HEAD_ROOT}/.github/prompts/code-review-checklist.md": checklist,
+            },
+        )
+        assert code == 0, log
+        assert _RUNNER_DEFAULTS not in log
+        assert "[WARN] entry 1/1: could not read the reviewer prompt" in log
+        assert "Consumer 1/1: not evaluated" in log
+        assert NOT_EVALUATED_NOTICE in log
+
+    def test_an_incomplete_prompt_beside_a_missing_one_still_flags(
+        self, tmp_path: Path
+    ) -> None:
+        code, log = self._run(
+            tmp_path,
+            prompts={f"{HEAD_ROOT}/.github/prompts/code-review-system.md": None},
+            prompt_guidance=_lacking_matcher(tmp_path),
+        )
+        assert code == 1, log
+        assert "[FLAG] entry 1/1: reviewer prompt lacks: some-item" in log
+
+    def test_a_failed_lookup_is_not_reported_as_an_unread_list(
+        self, tmp_path: Path
+    ) -> None:
+        """The list was read, and the runner row says so; only this entry's
+        lookup failed (PR #332 round 1, claude)."""
+        stub = tmp_path / "crashing_runner_targets.py"
+        stub.write_text(
+            "import runpy, sys\n"
+            "if '--repo' in sys.argv[1:]:\n"
+            "    raise AssertionError('lookup crashed')\n"
+            f"sys.argv[0] = {str(RUNNER_TARGETS)!r}\n"
+            f"runpy.run_path({str(RUNNER_TARGETS)!r}, run_name='__main__')\n",
+            encoding="utf-8",
+        )
+        code, log = self._run(tmp_path, runner_targets=stub)
+        assert code == 0, log
+        assert (
+            "[WARN] entry 1/1: no review workflow, and the runner target lookup "
+            "failed -- not evaluated this run"
+        ) in log
+        assert "was not read" not in log
+        assert "target list: readable" in log
+        summary = (tmp_path / "summary.md").read_text(encoding="utf-8")
+        assert "| 1/1 | not evaluated (runner target list lookup failed) |" in summary
+
+    def test_a_direct_callers_missing_prompt_still_flags(self, tmp_path: Path) -> None:
+        code, log = self._run(
+            tmp_path,
+            target_list=DEFAULT_RUNNER_TARGETS,
+            prompts={
+                _CONSUMER_WF: _runner_workflow(LATEST_RELEASE),
+                f"{HEAD_ROOT}/.github/prompts/code-review-system.md": None,
+            },
+            required_secrets=(),
+            consumer_runs=None,
+        )
+        assert code == 1, log
+        assert (
+            "[FLAG] entry 1/1: no reviewer prompt at .github/prompts/code-review-system.md"
+            in log
+        )
+        assert _RUNNER_DEFAULTS not in log
 
 
 def test_every_expression_opener_in_the_workflow_is_closed() -> None:

@@ -241,8 +241,8 @@ jobs:
     if: github.event.schedule == '0 0 * * *' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
-      # Needed for .github/scripts/pin_freshness.py, prompt_guidance.py and
-      # review_run_health.py (stdlib only, no install).
+      # Needed for .github/scripts/pin_freshness.py, prompt_guidance.py,
+      # review_run_health.py and runner_targets.py (stdlib only, no install).
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
 
       - name: Mint App token
@@ -310,6 +310,8 @@ jobs:
           RUNNER_PROMPT_DIR="default-prompts"
           RUNNER_WORKFLOW=".github/workflows/review.yml"
           RUN_HEALTH="${GITHUB_WORKSPACE}/.github/scripts/review_run_health.py"
+          RUNNER_TARGET_LIST=".github/review-targets.txt"
+          RUNNER_TARGETS="${GITHUB_WORKSPACE}/.github/scripts/runner_targets.py"
 
           # Stale cutoff for known-bad startup_failure runs
           STALE_BEFORE="2026-06-09T00:00:00Z"
@@ -537,6 +539,35 @@ jobs:
             done
           }
 
+          # The runner's target list (AT-3980), read once. A repository the
+          # runner reviews has no review workflow of its own, on purpose, so
+          # an entry without one is looked up here before it is flagged;
+          # runner_targets.py applies the rules of the runner's allowlist
+          # job. The list sits in a private repository and is not a secret,
+          # so Actions would not mask it: it stays in a file, and no record
+          # or name from it is echoed. targets_state is
+          #   read    -- parsed; entries are looked up in it;
+          #   refused -- absent (HTTP 404) or malformed: the runner refuses
+          #              every dispatch, and the runner entry flags it;
+          #   unread  -- any other failure: nothing is known.
+          runner_target_list=$(mktemp)
+          targets_state=unread
+          targets_err=$(mktemp)
+          if targets_resp=$(gh api "repos/${RUNNER_REPO}/contents/${RUNNER_TARGET_LIST}" 2>"$targets_err"); then
+            if targets_b64=$(jq -er '.content | strings' <<<"$targets_resp" 2>/dev/null) \
+              && base64 -d <<<"$targets_b64" > "$runner_target_list" 2>/dev/null; then
+              targets_rc=0
+              python3 "$RUNNER_TARGETS" --targets "$runner_target_list" || targets_rc=$?
+              case "$targets_rc" in
+                0) targets_state=read ;;
+                3) targets_state=refused ;;
+              esac
+            fi
+          elif grep -q 'HTTP 404' "$targets_err"; then
+            targets_state=refused
+          fi
+          rm -f "$targets_err"
+
           total=${#CONSUMERS[@]}
           i=0
           for name in "${CONSUMERS[@]}"; do
@@ -591,12 +622,51 @@ jobs:
               done < <(gh api "repos/${slug}/contents/.github/workflows" 2>/dev/null | jq -r '.[]?.name // empty')
             fi
 
-            if [ -z "$wf" ]; then
+            # The runner's prompt directory for this entry, "-" when the
+            # runner does not review it, empty when that is not known (the
+            # list was not read or was refused, or the lookup failed).
+            runner_dir=""
+            if [ "$targets_state" = read ]; then
+              runner_dir=$(python3 "$RUNNER_TARGETS" --targets "$runner_target_list" --repo "$slug") \
+                || runner_dir=""
+            fi
+            # runner_target: no workflow, and the runner reviews it. Checks
+            # 1-3 judge a direct caller's own runs, pin and secrets, so they
+            # are skipped; the runner entry below judges the pin and runs
+            # that review it. targets_unknown: no workflow, and whether the
+            # runner reviews it cannot be told, so the entry is not evaluated.
+            runner_target=0
+            targets_unknown=""
+            secret_keys=("${REQUIRED_SECRETS[@]}")
+            if [ -z "$wf" ] && [ -n "$runner_dir" ] && [ "$runner_dir" != "-" ]; then
+              runner_target=1
+              secret_keys=()
+              echo "  entry ${i}/${total}: runner target: workflow, pin and secret checks skipped (the runner entry judges its pin and runs)"
+            elif [ -z "$wf" ] && [ -z "$runner_dir" ]; then
+              if [ "$targets_state" = refused ]; then
+                targets_unknown="refused"
+                echo "  [WARN] entry ${i}/${total}: no review workflow, and the runner target list is refused -- not evaluated this run"
+              elif [ "$targets_state" = read ]; then
+                # The list was read; only this entry's lookup failed.
+                targets_unknown="lookup failed"
+                echo "  [WARN] entry ${i}/${total}: no review workflow, and the runner target lookup failed -- not evaluated this run"
+              else
+                targets_unknown="not read"
+                echo "  [WARN] entry ${i}/${total}: no review workflow, and the runner target list was not read -- not evaluated this run"
+              fi
+              consumer_scan_error=1
+              secret_keys=()
+            elif [ -z "$wf" ]; then
               echo "  [FLAG] entry ${i}/${total}: no review workflow found"
               consumer_flags=$((consumer_flags + 1))
               wf_absent=1
             else
               echo "  workflow=${wf}"
+              if [ -n "$runner_dir" ] && [ "$runner_dir" != "-" ]; then
+                # Mid-migration, and not a fault: the runner record lands
+                # before the workflow is deleted.
+                echo "::notice::entry ${i}/${total}: a review workflow and a runner record both cover it (migration in progress); checked as a direct caller"
+              fi
 
               # 1. Recent review-workflow runs
               # A listing that fails is not an empty one: it leaves the
@@ -719,8 +789,9 @@ jobs:
             # excludes the consumer counts as absent: an org-level 403, or any
             # level that failed otherwise, raises a notice after the loop and,
             # unless the other level confirms a copy, leaves Dependabot
-            # "unknown" rather than 0 (AT-2888).
-            for key in "${REQUIRED_SECRETS[@]}"; do
+            # "unknown" rather than 0 (AT-2888). secret_keys is empty for a
+            # runner target and for an entry not evaluated above.
+            for key in "${secret_keys[@]}"; do
               actions_ok=0
               if check_org_secret_grants_repo actions "$key" "$name"; then
                 actions_ok=1
@@ -882,6 +953,11 @@ jobs:
               sys_path="${BASE_PROMPT_DIR}/code-review-system.md"
               chk_path="${BASE_PROMPT_DIR}/code-review-checklist.md"
             fi
+            if [ "$runner_target" = 1 ]; then
+              # The runner names the directory in the target's record.
+              sys_path="${runner_dir}/code-review-system.md"
+              chk_path="${runner_dir}/code-review-checklist.md"
+            fi
             custom_sys=$(sed -nE 's/^[[:space:]]*code-review-system-prompt-path:[[:space:]]*["'"'"']?([^"'"'"'#]*[^"'"'"'# ]).*/\1/p' <<<"$content" | head -1)
             custom_chk=$(sed -nE 's/^[[:space:]]*code-review-checklist-path:[[:space:]]*["'"'"']?([^"'"'"'#]*[^"'"'"'# ]).*/\1/p' <<<"$content" | head -1)
             sys_path="${custom_sys:-$sys_path}"
@@ -897,7 +973,11 @@ jobs:
               echo "  prompt availability: skipped (positive control not read)"
               prompt_note=" (prompt availability not evaluated: positive control not read)"
               prompt_result="not evaluated (positive control not read)"
-            elif [ "$is_base_repo" = 0 ] && [ "$wf_read" -eq 0 ]; then
+            elif [ -n "$targets_unknown" ]; then
+              # Counted once, above: the paths depend on whether the runner
+              # reviews it.
+              prompt_result="not evaluated (runner target list ${targets_unknown})"
+            elif [ "$is_base_repo" = 0 ] && [ "$runner_target" = 0 ] && [ "$wf_read" -eq 0 ]; then
               # The paths come from the workflow body, so without one the
               # defaults are a guess and an absent default proves nothing.
               # An absent workflow is check 2's standing flag, not a scan
@@ -915,6 +995,49 @@ jobs:
               prompt_paths_unread=$((prompt_paths_unread + 1))
               prompt_note=" (prompt availability not evaluated: declared prompt path)"
               prompt_result="not evaluated (declared prompt path is not a plain repository path)"
+            elif [ "$runner_target" = 1 ]; then
+              # The runner passes default_prompts_path, and prepare reads its
+              # default-prompts/ for each file the target's base branch
+              # lacks, so an absent file is not a fault; the runner entry
+              # checks those defaults. Only absence falls through, and file
+              # by file: an empty file fails prepare, and a fetch that failed
+              # proves nothing, so each file is probed on its own (an absent
+              # first file must not hide the second), then the files present
+              # are judged together, as prepare reads them.
+              runner_present=()
+              runner_probe_failed=0
+              for runner_prompt in "$sys_path" "$chk_path"; do
+                if check_prompt_guidance "$slug" "" "$runner_prompt" "" >/dev/null; then
+                  runner_present+=("$runner_prompt")
+                else
+                  case $? in
+                    1) runner_present+=("$runner_prompt") ;;
+                    2) ;;
+                    *) runner_probe_failed=1 ;;
+                  esac
+                fi
+              done
+              runner_note=""
+              [ "${#runner_present[@]}" -eq 2 ] || runner_note=" (runner default prompts in use)"
+              if [ "$runner_probe_failed" -eq 1 ]; then
+                echo "  [WARN] entry ${i}/${total}: could not read the reviewer prompt -- not evaluated this run"
+                consumer_scan_error=1
+                prompt_result="not evaluated"
+              elif [ "${#runner_present[@]}" -eq 0 ]; then
+                echo "  prompt availability: readable${runner_note}"
+                prompt_result="readable${runner_note}"
+              elif prompt_missing=$(check_prompt_guidance "$slug" "" "${runner_present[0]}" "${runner_present[1]:-}"); then
+                echo "  prompt availability: readable${runner_note}"
+                prompt_result="readable${runner_note}"
+              elif [ $? -eq 1 ]; then
+                echo "  [FLAG] entry ${i}/${total}: reviewer prompt lacks: ${prompt_missing}"
+                consumer_flags=$((consumer_flags + 1))
+                prompt_result="FLAG: lacks ${prompt_missing}"
+              else
+                echo "  [WARN] entry ${i}/${total}: could not read the reviewer prompt -- not evaluated this run"
+                consumer_scan_error=1
+                prompt_result="not evaluated"
+              fi
             elif prompt_missing=$(check_prompt_guidance "$slug" "" "$sys_path" "$chk_path"); then
               echo "  prompt availability: readable"
               prompt_result="readable"
@@ -965,7 +1088,7 @@ jobs:
           # after the consumers: the runner is not a consumer, so it neither
           # counts in scan_errors nor takes an entry index, and a flag here
           # raises its own error rather than the consumers' one.
-          echo "::group::Runner default prompts, review pin and review runs"
+          echo "::group::Runner default prompts, target list, review pin and review runs"
           runner_not_evaluated=0
           runner_flag=0
           if [ "$prompt_check" -eq 0 ]; then
@@ -995,6 +1118,28 @@ jobs:
             esac
           fi
           echo "| ${RUNNER_REPO} \`${RUNNER_PROMPT_DIR}/\` | ${prompt_result} |" >> "$SUMMARY"
+
+          # The target list read before the loop. Absent or malformed, the
+          # runner's allowlist job refuses every dispatch, so every target
+          # goes unreviewed: one flag here, not one per consumer entry.
+          case "$targets_state" in
+            read)
+              echo "  target list: readable"
+              targets_result="readable"
+              ;;
+            refused)
+              echo "  [FLAG] runner target list is absent or malformed -- the runner refuses every dispatch"
+              runner_flag=1
+              targets_result="FLAG: absent or malformed"
+              ;;
+            *)
+              echo "  [WARN] could not read the runner target list -- not evaluated this run"
+              runner_not_evaluated=1
+              targets_result="not evaluated"
+              ;;
+          esac
+          rm -f "$runner_target_list"
+          echo "| ${RUNNER_REPO} \`${RUNNER_TARGET_LIST}\` | ${targets_result} |" >> "$SUMMARY"
 
           # The runner's review pin: every runner target is reviewed by the
           # orchestrator RUNNER_WORKFLOW pins, so this is check 2's pin
@@ -1097,7 +1242,7 @@ jobs:
             echo "::notice::${prompt_paths_unread} consumer(s) declare a prompt path this check does not read -- prompt availability not evaluated for them"
           fi
           if [ "$runner_not_evaluated" -ne 0 ]; then
-            echo "::notice::runner default prompts, review pin or review runs could not be fetched -- not evaluated"
+            echo "::notice::runner default prompts, target list, review pin or review runs could not be fetched -- not evaluated"
           fi
           if [ "$dependabot_org_denied" -gt 0 ]; then
             echo "::notice::org-level Dependabot secrets could not be read (HTTP 403) -- usually the fleet App lacks the organization permission \"Dependabot secrets\" (organization_dependabot_secrets: read); a rate limit also answers 403; org level not read for ${dependabot_org_denied} secret check(s)"
@@ -1107,7 +1252,7 @@ jobs:
           fi
 
           if [ "$runner_flag" -ne 0 ]; then
-            echo "::error::Runner default prompts, review pin or review runs flagged"
+            echo "::error::Runner default prompts, target list, review pin or review runs flagged"
           fi
           if [ "$any_flag" -ne 0 ]; then
             echo "::error::One or more consumers flagged"
