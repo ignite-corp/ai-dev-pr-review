@@ -65,7 +65,8 @@ This repo is PUBLIC. Ruleset IDs, ruleset bodies, and the tracked-consumer list 
   adoption precede stale-copy removal (MIGRATION.md). Freshness tolerance alone does not prove
   adoption of the particular release.
   Declared prompt paths must be plain relative paths; expressions, `..`, and
-  queries are not requested and have their own notice. Absent prompts flag;
+  queries are not requested and have their own notice. Absent prompts flag
+  (a runner target excepted, below);
   failed fetches are not evaluated. The positive control fetches this commit's
   actual Codex base instructions through the same fetch/matcher path and
   requires the full shared rules in `.github/scripts/prompt_guidance.py`.
@@ -90,6 +91,23 @@ This repo is PUBLIC. Ruleset IDs, ruleset bodies, and the tracked-consumer list 
   consumer. Run titles name the target and are dropped by the fetch's `--jq`
   projection; run ids are not printed. A fetch that fails is "not
   evaluated"; a flag raises the runner's error.
+- runner targets (AT-3980): the runner's `.github/review-targets.txt` is
+  read once per run and parsed by `.github/scripts/runner_targets.py`, which
+  applies the runner allowlist job's rules; its test table was run through
+  the runner's own step when written, and a change to the runner's rules
+  needs the module changed with it. A consumer entry with no review
+  workflow is looked up there. A
+  runner target skips checks 1-3, since the runner entry judges the pin and
+  runs that review it, and still gets checks 4-6; check 6 reads the prompt
+  directory its record names, and a missing file there reads as the runner
+  default (the runner passes `default_prompts_path`), not a flag. Not a
+  target: flagged as before. An entry with a workflow that is also a target
+  is checked as a direct caller, with a notice (mid-migration, MIGRATION.md).
+  A list that is absent (HTTP 404) or malformed makes the runner refuse every
+  dispatch, so it flags the runner entry, and leaves workflow-less entries
+  not evaluated; any other fetch failure leaves them and the runner's list
+  row not evaluated. The list is not a secret, so Actions does not mask it:
+  no record or name from it is printed, only entry indexes.
 
 The `health` job of `consumer-health.yml` authenticates as the fleet-admin App
 below, not as the review-pipeline App.
