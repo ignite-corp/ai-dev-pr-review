@@ -7,7 +7,7 @@ After `ignite-corp/ai-dev-pr-review` is created and tagged `v1.0.0`, open one PR
 1. Org or repo secrets present: `GOOGLE_AI_API_KEY`, Claude credentials (`CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`), and Codex credentials: `CODEX_ACCESS_TOKEN` (preferred) and/or `OPENAI_API_KEY` (quota fallback or API-only). Both Codex credentials are recommended for automatic fallback; see [Codex authentication](docs/codex-auth.md).
 2. Repo vars (optional -- every one has a working default, so a consumer can migrate without setting any). These are read inside the reusable workflows, so they appear neither in the thin trigger's `with:` block nor anywhere else in the consumer's tree. Commonly set: `PR_SIZE_LIMIT`, `REVIEW_MODE`, `ALLOW_AUTO_APPROVE`. For the complete set with defaults and effects see [Runtime configuration via `vars.*`](README.md#runtime-configuration-via-vars) -- that table is the single list and is deliberately not copied here. Set them under `Settings -> Secrets and variables -> Actions -> Variables`.
 3. `.github/prompts/code-review-system.md` and `.github/prompts/code-review-checklist.md` remain in the consumer repo. Do NOT delete.
-4. Branch protection on the consumer repo's main branch still requires the "AI Code Review" check — verify the new thin trigger's job name matches the protected check name, or update the branch protection rule alongside the migration PR.
+4. The consumer's ruleset (or branch protection) requires the check its review path produces. A direct caller produces `<job> / aggregate / Aggregate & Verdict`, where `<job>` is the thin trigger's calling job (`review` in `examples/consumer-thin-trigger.yml`); a runner target produces `AI Code Review`, created by the reviewer App. Verify the required context matches the path the repository is on, or update it alongside the migration PR. For a ruleset-tracked consumer, change it through `RULESET_CONFIG` and `ruleset-sync.yml`, never the UI (AGENTS.md, "Rulesets are code").
 5. The thin trigger's `pull_request` carries no `branches:` filter, so a review round runs on PRs to every base branch, not only `main` -- more model spend and more PR comments than a base-filtered trigger. This is deliberate: a base filter leaves the required check absent on a PR based on a topic branch (AT-2412). To cut volume, exclude paths with [`.github/lens-ignore`](README.md#excluding-paths-from-review-githublens-ignore). It skips a round only when every changed file is excluded: the reviewers do not run and the check still reports success as `skipped (policy)`. On any other PR it only shrinks the diff they read, and all reviewers still run. Do not use a workflow-level `paths:` / `paths-ignore:` filter instead: a filtered-out PR gets no check at all, which brings the absent check back.
 
 ---
@@ -165,7 +165,7 @@ Same delete/add/keep lists as `ai-dev-cab`. Note: this repo is the architectural
 
 ## Consumer: generic new repo (e.g., `<org>/<repo>`)
 
-Repo: any cross-org consumer that does NOT currently have the workflows and will run reviews on its own org's Actions minutes. An `ignite-pilot-org` repo does not take this path: it is reviewed by the runner, with no workflow of its own (see [Cross-org usage](README.md#cross-org-usage)).
+Repo: any cross-org consumer that does NOT currently have the workflows and will run reviews on its own org's Actions minutes. An `ignite-pilot-org` repo does not take this path: it is reviewed by the runner, with no workflow of its own (see [Cross-org usage](README.md#cross-org-usage)). An `ignite-corp` repo can be reviewed by the runner too; to move one that already calls the orchestrator, see [Moving a direct caller to the runner](#moving-a-direct-caller-to-the-runner-at-3734).
 
 **Prerequisites:**
 1. Org admin: configure `GOOGLE_AI_API_KEY`, Claude credentials (`CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`), and Codex credentials as org-level secrets in the target org. Codex prefers `CODEX_ACCESS_TOKEN`; `OPENAI_API_KEY` provides quota fallback or API-only use. Both are recommended for automatic fallback; see [Codex authentication](docs/codex-auth.md). Grant the consumer repo access to the configured secrets.
@@ -189,6 +189,31 @@ Repo: any cross-org consumer that does NOT currently have the workflows and will
    - "anthropics/claude-code-action denied by allowlist" -> add it to the org Actions allowlist
    - "permission denied for pull-requests write" -> adjust `permissions:` in the thin trigger or in repo settings
 4. Verify the verdict comment posts.
+
+---
+
+## Moving a direct caller to the runner (AT-3734)
+
+Repo: an `ignite-corp` consumer that calls the orchestrator from its own review workflow, moving to the runner, [`ignite-corp/ai-dev-pr-review-runner`](https://github.com/ignite-corp/ai-dev-pr-review-runner#targets). After the move the repository holds no review workflow and needs no reviewer secrets; the runner reviews its PRs under its own. `<repo>` below stands for the repository being moved.
+
+**Before you start:** the reviewer App is installed on the repository. If `<repo>` is ruleset-tracked, the operator holding the canonical copy of `RULESET_CONFIG` is at hand for step 3, since the secret cannot be read back (AGENTS.md, "Rulesets are code").
+
+Steps 1-4 run in one sitting, so the time both paths cover the repository stays short:
+
+1. **Runner record.** In the runner repository, add an exact record `ignite-corp/<repo> .github/prompts` (or `.prompts`) to `.github/review-targets.txt`. Do not use an `ignite-corp/*` wildcard: it would enrol every repository in the organization. After it merges, wait out the review relay's allowlist cache (`CACHE_TTL_SECONDS` in ai-dev-infra-common's `lambda/review-relay/`, 300 seconds as read on 2026-12-02) before step 2.
+2. **Workflow deletion PR.** In `<repo>`, open a PR that deletes its review workflow (`.github/workflows/review-ai.yml` or `ai-review.yml`). Keep `.github/prompts/`: the runner reads the prompt pair from the base branch and falls back to its own `default-prompts/` only for a file that is absent. A `pull_request` run uses the PR's own workflows, so the direct call does not run on this PR. Confirm the runner is dispatched and an `AI Code Review` check appears on the PR head. The PR is blocked at this point, because the old required check never reports; that is expected. Do not merge it yet.
+3. **Ruleset.** Replace the required check `<job> / aggregate / Aggregate & Verdict` with `{"context": "AI Code Review", "integration_id": 4196135}` (the reviewer App, `ignite-ai-review-approver`; AGENTS.md, "Authentication") in `<repo>`'s `RULESET_CONFIG` entry, rewrite the whole secret, and run `ruleset-sync.yml` (AGENTS.md, "Rulesets are code"). Keep a copy of the value before the change for the rollback.
+4. **Confirm.** Read the live ruleset back with `gh api repos/ignite-corp/<repo>/rulesets/<id>` and check that the step 2 PR now satisfies the ruleset through the new check. Then merge it.
+
+If `<repo>` is a consumer-health entry (a `RULESET_CONFIG` key), then from step 1 until the step 2 PR merges, consumer-health reports it as checked as a direct caller, with a notice that a review workflow and a runner record both cover it. Once the workflow is gone it reports the entry as a runner target: the workflow, pin and secret checks are skipped, since the runner entry judges the runner's pin and review runs, and a prompt file `<repo>` lacks reads as the runner default rather than a flag.
+
+**Rollback:**
+
+1. Revert the step 2 PR, which restores the review workflow.
+2. Write `<repo>`'s original required check back into `RULESET_CONFIG` from the copy kept in step 3, and run `ruleset-sync.yml`.
+3. Remove the runner record.
+
+The organization secrets were not touched, so the restored direct call runs as before. Stopped before step 3, reverting or closing the step 2 PR and removing the record is enough.
 
 ---
 

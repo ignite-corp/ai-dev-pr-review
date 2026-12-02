@@ -340,6 +340,8 @@ These tune behavior without code changes. Set them under repository or organizat
 
 They are read in the repository that runs the workflow. On the runner path ([automatic dispatch](https://github.com/ignite-corp/ai-dev-pr-review-runner#automatic-dispatch)) that is `ignite-corp/ai-dev-pr-review-runner`, so the values come from the runner repository and its `ignite-corp` organization variables, never from the target repository: a target cannot set its own `PR_SIZE_LIMIT`.
 
+The required status check differs on that path too. A direct caller's ruleset requires its own aggregate job, `<job> / aggregate / Aggregate & Verdict`. A runner target has no such job: the runner's reviewer App creates an `AI Code Review` check run on the PR head ([Target check lifecycle](https://github.com/ignite-corp/ai-dev-pr-review-runner#target-check-lifecycle)), and that is the context its ruleset requires. Moving a repository from one path to the other changes the required check: see [MIGRATION.md](MIGRATION.md#moving-a-direct-caller-to-the-runner-at-3734).
+
 | Var | Default | Affects |
 |---|---|---|
 | `PR_SIZE_LIMIT` | `3000` | Skip review when added+deleted lines exceed this. Lines in files `.github/lens-ignore` excludes at both the base and the head commit are not counted (see [Excluding paths from review](#excluding-paths-from-review-githublens-ignore)). Comments on the PR and returns `skip=true`. Once `PR_SIZE_LIMIT_ADDITIONS` or `PR_SIZE_LIMIT_DELETIONS` is set this combined check is dropped, and `PR_SIZE_LIMIT` is only the limit for an axis whose own var is unset. |
