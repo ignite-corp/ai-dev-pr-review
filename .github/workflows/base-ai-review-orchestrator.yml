@@ -67,6 +67,21 @@ on:
         required: false
         type: string
         default: ""
+      review_mode:
+        description: "Review mode override (parallel or sequential); empty uses REVIEW_MODE, then parallel"
+        required: false
+        type: string
+        default: ""
+      pr_size_limit:
+        description: "Combined size limit override; empty uses PR_SIZE_LIMIT, then 3000. Per-axis variables keep their precedence"
+        required: false
+        type: string
+        default: ""
+      allow_auto_approve:
+        description: "Optional true or false; invalid nonempty values fail prepare. Set false to disable formal verdict reviews for this call. Cannot enable reviews when ALLOW_AUTO_APPROVE is off; empty preserves the variable"
+        required: false
+        type: string
+        default: ""
     secrets:
       OPENAI_API_KEY:
         required: false
@@ -117,7 +132,7 @@ permissions:
   contents: read
   pull-requests: write
 
-# vars.REVIEW_MODE: "parallel" (default) or "sequential"
+# inputs.review_mode overrides vars.REVIEW_MODE: parallel (default) or sequential.
 
 jobs:
   prepare:
@@ -134,6 +149,9 @@ jobs:
       code-review-system-prompt-path: ${{ inputs.code-review-system-prompt-path }}
       code-review-checklist-path: ${{ inputs.code-review-checklist-path }}
       default_prompts_path: ${{ inputs.default_prompts_path }}
+      pr_size_limit: ${{ inputs.pr_size_limit }}
+      review_mode: ${{ inputs.review_mode }}
+      allow_auto_approve: ${{ inputs.allow_auto_approve }}
     secrets:
       # Read only when target_repo names another repository: prepare mints
       # the App token that reaches the target's PR from it (AT-2520).
@@ -142,7 +160,7 @@ jobs:
   # --- Parallel mode: selected slots run together. ---
   review-1-p:
     if: >-
-      ${{ vars.REVIEW_MODE != 'sequential' && needs.prepare.outputs.skip == 'false' && needs.prepare.outputs.reviewer_1 != '' }}
+      ${{ (inputs.review_mode || vars.REVIEW_MODE || 'parallel') != 'sequential' && needs.prepare.outputs.skip == 'false' && needs.prepare.outputs.reviewer_1 != '' }}
     needs: prepare
     uses: ./.github/workflows/base-ai-review-single.yml
     with:
@@ -164,7 +182,7 @@ jobs:
 
   review-2-p:
     if: >-
-      ${{ vars.REVIEW_MODE != 'sequential' && needs.prepare.outputs.skip == 'false' && needs.prepare.outputs.reviewer_2 != '' }}
+      ${{ (inputs.review_mode || vars.REVIEW_MODE || 'parallel') != 'sequential' && needs.prepare.outputs.skip == 'false' && needs.prepare.outputs.reviewer_2 != '' }}
     needs: prepare
     uses: ./.github/workflows/base-ai-review-single.yml
     with:
@@ -186,7 +204,7 @@ jobs:
 
   review-3-p:
     if: >-
-      ${{ vars.REVIEW_MODE != 'sequential' && needs.prepare.outputs.skip == 'false' && needs.prepare.outputs.reviewer_3 != '' }}
+      ${{ (inputs.review_mode || vars.REVIEW_MODE || 'parallel') != 'sequential' && needs.prepare.outputs.skip == 'false' && needs.prepare.outputs.reviewer_3 != '' }}
     needs: prepare
     uses: ./.github/workflows/base-ai-review-single.yml
     with:
@@ -208,7 +226,7 @@ jobs:
 
   review-4-p:
     if: >-
-      ${{ vars.REVIEW_MODE != 'sequential' && needs.prepare.outputs.skip == 'false' && needs.prepare.outputs.reviewer_4 != '' }}
+      ${{ (inputs.review_mode || vars.REVIEW_MODE || 'parallel') != 'sequential' && needs.prepare.outputs.skip == 'false' && needs.prepare.outputs.reviewer_4 != '' }}
     needs: prepare
     uses: ./.github/workflows/base-ai-review-single.yml
     with:
@@ -231,7 +249,7 @@ jobs:
   # --- Sequential mode: selected slots run in configured priority order. ---
   review-1-s:
     if: >-
-      ${{ !cancelled() && vars.REVIEW_MODE == 'sequential' && needs.prepare.outputs.skip == 'false' && needs.prepare.outputs.reviewer_1 != '' }}
+      ${{ !cancelled() && (inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.prepare.outputs.skip == 'false' && needs.prepare.outputs.reviewer_1 != '' }}
     needs: prepare
     uses: ./.github/workflows/base-ai-review-single.yml
     with:
@@ -261,7 +279,7 @@ jobs:
   # successful early exit stops the chain; a failed job never stops it.
   review-2-s:
     if: >-
-      ${{ !cancelled() && vars.REVIEW_MODE == 'sequential' && needs.prepare.outputs.skip == 'false' && needs.prepare.outputs.reviewer_2 != '' && (needs.review-1-s.result == 'failure' || needs.review-1-s.outputs.early_exit != 'true') }}
+      ${{ !cancelled() && (inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.prepare.outputs.skip == 'false' && needs.prepare.outputs.reviewer_2 != '' && (needs.review-1-s.result == 'failure' || needs.review-1-s.outputs.early_exit != 'true') }}
     needs: [prepare, review-1-s]
     uses: ./.github/workflows/base-ai-review-single.yml
     with:
@@ -283,7 +301,7 @@ jobs:
 
   review-3-s:
     if: >-
-      ${{ !cancelled() && vars.REVIEW_MODE == 'sequential' && needs.prepare.outputs.skip == 'false' && needs.prepare.outputs.reviewer_3 != '' && (needs.review-1-s.result == 'failure' || needs.review-1-s.outputs.early_exit != 'true') && (needs.review-2-s.result == 'failure' || needs.review-2-s.outputs.early_exit != 'true') }}
+      ${{ !cancelled() && (inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.prepare.outputs.skip == 'false' && needs.prepare.outputs.reviewer_3 != '' && (needs.review-1-s.result == 'failure' || needs.review-1-s.outputs.early_exit != 'true') && (needs.review-2-s.result == 'failure' || needs.review-2-s.outputs.early_exit != 'true') }}
     needs: [prepare, review-1-s, review-2-s]
     uses: ./.github/workflows/base-ai-review-single.yml
     with:
@@ -305,7 +323,7 @@ jobs:
 
   review-4-s:
     if: >-
-      ${{ !cancelled() && vars.REVIEW_MODE == 'sequential' && needs.prepare.outputs.skip == 'false' && needs.prepare.outputs.reviewer_4 != '' && (needs.review-1-s.result == 'failure' || needs.review-1-s.outputs.early_exit != 'true') && (needs.review-2-s.result == 'failure' || needs.review-2-s.outputs.early_exit != 'true') && (needs.review-3-s.result == 'failure' || needs.review-3-s.outputs.early_exit != 'true') }}
+      ${{ !cancelled() && (inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.prepare.outputs.skip == 'false' && needs.prepare.outputs.reviewer_4 != '' && (needs.review-1-s.result == 'failure' || needs.review-1-s.outputs.early_exit != 'true') && (needs.review-2-s.result == 'failure' || needs.review-2-s.outputs.early_exit != 'true') && (needs.review-3-s.result == 'failure' || needs.review-3-s.outputs.early_exit != 'true') }}
     needs: [prepare, review-1-s, review-2-s, review-3-s]
     uses: ./.github/workflows/base-ai-review-single.yml
     with:
@@ -404,6 +422,8 @@ jobs:
     with:
       reviewers: ${{ inputs.reviewers }}
       skip_reason: ${{ inputs.skip_reason }}
+      review_mode: ${{ inputs.review_mode }}
+      allow_auto_approve: ${{ inputs.allow_auto_approve }}
       pr_number: ${{ inputs.pr_number || '' }}
       target_repo: ${{ inputs.target_repo }}
       head_sha: ${{ needs.prepare.outputs.head_sha }}
@@ -430,49 +450,49 @@ jobs:
       excluded_paths: ${{ needs.prepare.outputs.excluded_paths }}
       binary_paths: ${{ needs.prepare.outputs.binary_paths }}
       claude_result: >-
-        ${{ (needs.prepare.outputs.reviewer_1 == 'claude' && (vars.REVIEW_MODE == 'sequential' && needs.review-1-s.result || needs.review-1-p.result)) ||
-        (needs.prepare.outputs.reviewer_2 == 'claude' && (vars.REVIEW_MODE == 'sequential' && needs.review-2-s.result || needs.review-2-p.result)) ||
-        (needs.prepare.outputs.reviewer_3 == 'claude' && (vars.REVIEW_MODE == 'sequential' && needs.review-3-s.result || needs.review-3-p.result)) ||
-        (needs.prepare.outputs.reviewer_4 == 'claude' && (vars.REVIEW_MODE == 'sequential' && needs.review-4-s.result || needs.review-4-p.result)) || '' }}
+        ${{ (needs.prepare.outputs.reviewer_1 == 'claude' && ((inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.review-1-s.result || needs.review-1-p.result)) ||
+        (needs.prepare.outputs.reviewer_2 == 'claude' && ((inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.review-2-s.result || needs.review-2-p.result)) ||
+        (needs.prepare.outputs.reviewer_3 == 'claude' && ((inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.review-3-s.result || needs.review-3-p.result)) ||
+        (needs.prepare.outputs.reviewer_4 == 'claude' && ((inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.review-4-s.result || needs.review-4-p.result)) || '' }}
       codex_result: >-
-        ${{ (needs.prepare.outputs.reviewer_1 == 'codex' && (vars.REVIEW_MODE == 'sequential' && needs.review-1-s.result || needs.review-1-p.result)) ||
-        (needs.prepare.outputs.reviewer_2 == 'codex' && (vars.REVIEW_MODE == 'sequential' && needs.review-2-s.result || needs.review-2-p.result)) ||
-        (needs.prepare.outputs.reviewer_3 == 'codex' && (vars.REVIEW_MODE == 'sequential' && needs.review-3-s.result || needs.review-3-p.result)) ||
-        (needs.prepare.outputs.reviewer_4 == 'codex' && (vars.REVIEW_MODE == 'sequential' && needs.review-4-s.result || needs.review-4-p.result)) || '' }}
+        ${{ (needs.prepare.outputs.reviewer_1 == 'codex' && ((inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.review-1-s.result || needs.review-1-p.result)) ||
+        (needs.prepare.outputs.reviewer_2 == 'codex' && ((inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.review-2-s.result || needs.review-2-p.result)) ||
+        (needs.prepare.outputs.reviewer_3 == 'codex' && ((inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.review-3-s.result || needs.review-3-p.result)) ||
+        (needs.prepare.outputs.reviewer_4 == 'codex' && ((inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.review-4-s.result || needs.review-4-p.result)) || '' }}
       gemini_result: >-
-        ${{ (needs.prepare.outputs.reviewer_1 == 'gemini' && (vars.REVIEW_MODE == 'sequential' && needs.review-1-s.result || needs.review-1-p.result)) ||
-        (needs.prepare.outputs.reviewer_2 == 'gemini' && (vars.REVIEW_MODE == 'sequential' && needs.review-2-s.result || needs.review-2-p.result)) ||
-        (needs.prepare.outputs.reviewer_3 == 'gemini' && (vars.REVIEW_MODE == 'sequential' && needs.review-3-s.result || needs.review-3-p.result)) ||
-        (needs.prepare.outputs.reviewer_4 == 'gemini' && (vars.REVIEW_MODE == 'sequential' && needs.review-4-s.result || needs.review-4-p.result)) || '' }}
+        ${{ (needs.prepare.outputs.reviewer_1 == 'gemini' && ((inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.review-1-s.result || needs.review-1-p.result)) ||
+        (needs.prepare.outputs.reviewer_2 == 'gemini' && ((inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.review-2-s.result || needs.review-2-p.result)) ||
+        (needs.prepare.outputs.reviewer_3 == 'gemini' && ((inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.review-3-s.result || needs.review-3-p.result)) ||
+        (needs.prepare.outputs.reviewer_4 == 'gemini' && ((inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.review-4-s.result || needs.review-4-p.result)) || '' }}
       copilot_result: >-
-        ${{ (needs.prepare.outputs.reviewer_1 == 'copilot' && (vars.REVIEW_MODE == 'sequential' && needs.review-1-s.result || needs.review-1-p.result)) ||
-        (needs.prepare.outputs.reviewer_2 == 'copilot' && (vars.REVIEW_MODE == 'sequential' && needs.review-2-s.result || needs.review-2-p.result)) ||
-        (needs.prepare.outputs.reviewer_3 == 'copilot' && (vars.REVIEW_MODE == 'sequential' && needs.review-3-s.result || needs.review-3-p.result)) ||
-        (needs.prepare.outputs.reviewer_4 == 'copilot' && (vars.REVIEW_MODE == 'sequential' && needs.review-4-s.result || needs.review-4-p.result)) || '' }}
+        ${{ (needs.prepare.outputs.reviewer_1 == 'copilot' && ((inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.review-1-s.result || needs.review-1-p.result)) ||
+        (needs.prepare.outputs.reviewer_2 == 'copilot' && ((inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.review-2-s.result || needs.review-2-p.result)) ||
+        (needs.prepare.outputs.reviewer_3 == 'copilot' && ((inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.review-3-s.result || needs.review-3-p.result)) ||
+        (needs.prepare.outputs.reviewer_4 == 'copilot' && ((inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.review-4-s.result || needs.review-4-p.result)) || '' }}
       # The code the Copilot slot's own step published, by the same slot
       # identity as copilot_result (AT-3487). Never the artifact's error.
       copilot_failure: >-
-        ${{ (needs.prepare.outputs.reviewer_1 == 'copilot' && (vars.REVIEW_MODE == 'sequential' && needs.review-1-s.outputs.copilot_failure || needs.review-1-p.outputs.copilot_failure)) ||
-        (needs.prepare.outputs.reviewer_2 == 'copilot' && (vars.REVIEW_MODE == 'sequential' && needs.review-2-s.outputs.copilot_failure || needs.review-2-p.outputs.copilot_failure)) ||
-        (needs.prepare.outputs.reviewer_3 == 'copilot' && (vars.REVIEW_MODE == 'sequential' && needs.review-3-s.outputs.copilot_failure || needs.review-3-p.outputs.copilot_failure)) ||
-        (needs.prepare.outputs.reviewer_4 == 'copilot' && (vars.REVIEW_MODE == 'sequential' && needs.review-4-s.outputs.copilot_failure || needs.review-4-p.outputs.copilot_failure)) || '' }}
+        ${{ (needs.prepare.outputs.reviewer_1 == 'copilot' && ((inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.review-1-s.outputs.copilot_failure || needs.review-1-p.outputs.copilot_failure)) ||
+        (needs.prepare.outputs.reviewer_2 == 'copilot' && ((inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.review-2-s.outputs.copilot_failure || needs.review-2-p.outputs.copilot_failure)) ||
+        (needs.prepare.outputs.reviewer_3 == 'copilot' && ((inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.review-3-s.outputs.copilot_failure || needs.review-3-p.outputs.copilot_failure)) ||
+        (needs.prepare.outputs.reviewer_4 == 'copilot' && ((inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.review-4-s.outputs.copilot_failure || needs.review-4-p.outputs.copilot_failure)) || '' }}
       # The same for Claude's quota-chain code (AT-3714).
       claude_failure: >-
-        ${{ (needs.prepare.outputs.reviewer_1 == 'claude' && (vars.REVIEW_MODE == 'sequential' && needs.review-1-s.outputs.claude_failure || needs.review-1-p.outputs.claude_failure)) ||
-        (needs.prepare.outputs.reviewer_2 == 'claude' && (vars.REVIEW_MODE == 'sequential' && needs.review-2-s.outputs.claude_failure || needs.review-2-p.outputs.claude_failure)) ||
-        (needs.prepare.outputs.reviewer_3 == 'claude' && (vars.REVIEW_MODE == 'sequential' && needs.review-3-s.outputs.claude_failure || needs.review-3-p.outputs.claude_failure)) ||
-        (needs.prepare.outputs.reviewer_4 == 'claude' && (vars.REVIEW_MODE == 'sequential' && needs.review-4-s.outputs.claude_failure || needs.review-4-p.outputs.claude_failure)) || '' }}
+        ${{ (needs.prepare.outputs.reviewer_1 == 'claude' && ((inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.review-1-s.outputs.claude_failure || needs.review-1-p.outputs.claude_failure)) ||
+        (needs.prepare.outputs.reviewer_2 == 'claude' && ((inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.review-2-s.outputs.claude_failure || needs.review-2-p.outputs.claude_failure)) ||
+        (needs.prepare.outputs.reviewer_3 == 'claude' && ((inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.review-3-s.outputs.claude_failure || needs.review-3-p.outputs.claude_failure)) ||
+        (needs.prepare.outputs.reviewer_4 == 'claude' && ((inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.review-4-s.outputs.claude_failure || needs.review-4-p.outputs.claude_failure)) || '' }}
       # The same for Codex's quota-chain code (AT-3714).
       codex_failure: >-
-        ${{ (needs.prepare.outputs.reviewer_1 == 'codex' && (vars.REVIEW_MODE == 'sequential' && needs.review-1-s.outputs.codex_failure || needs.review-1-p.outputs.codex_failure)) ||
-        (needs.prepare.outputs.reviewer_2 == 'codex' && (vars.REVIEW_MODE == 'sequential' && needs.review-2-s.outputs.codex_failure || needs.review-2-p.outputs.codex_failure)) ||
-        (needs.prepare.outputs.reviewer_3 == 'codex' && (vars.REVIEW_MODE == 'sequential' && needs.review-3-s.outputs.codex_failure || needs.review-3-p.outputs.codex_failure)) ||
-        (needs.prepare.outputs.reviewer_4 == 'codex' && (vars.REVIEW_MODE == 'sequential' && needs.review-4-s.outputs.codex_failure || needs.review-4-p.outputs.codex_failure)) || '' }}
+        ${{ (needs.prepare.outputs.reviewer_1 == 'codex' && ((inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.review-1-s.outputs.codex_failure || needs.review-1-p.outputs.codex_failure)) ||
+        (needs.prepare.outputs.reviewer_2 == 'codex' && ((inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.review-2-s.outputs.codex_failure || needs.review-2-p.outputs.codex_failure)) ||
+        (needs.prepare.outputs.reviewer_3 == 'codex' && ((inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.review-3-s.outputs.codex_failure || needs.review-3-p.outputs.codex_failure)) ||
+        (needs.prepare.outputs.reviewer_4 == 'codex' && ((inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.review-4-s.outputs.codex_failure || needs.review-4-p.outputs.codex_failure)) || '' }}
       # The same for Gemini's quota-chain code (AT-3714).
       gemini_failure: >-
-        ${{ (needs.prepare.outputs.reviewer_1 == 'gemini' && (vars.REVIEW_MODE == 'sequential' && needs.review-1-s.outputs.gemini_failure || needs.review-1-p.outputs.gemini_failure)) ||
-        (needs.prepare.outputs.reviewer_2 == 'gemini' && (vars.REVIEW_MODE == 'sequential' && needs.review-2-s.outputs.gemini_failure || needs.review-2-p.outputs.gemini_failure)) ||
-        (needs.prepare.outputs.reviewer_3 == 'gemini' && (vars.REVIEW_MODE == 'sequential' && needs.review-3-s.outputs.gemini_failure || needs.review-3-p.outputs.gemini_failure)) ||
-        (needs.prepare.outputs.reviewer_4 == 'gemini' && (vars.REVIEW_MODE == 'sequential' && needs.review-4-s.outputs.gemini_failure || needs.review-4-p.outputs.gemini_failure)) || '' }}
+        ${{ (needs.prepare.outputs.reviewer_1 == 'gemini' && ((inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.review-1-s.outputs.gemini_failure || needs.review-1-p.outputs.gemini_failure)) ||
+        (needs.prepare.outputs.reviewer_2 == 'gemini' && ((inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.review-2-s.outputs.gemini_failure || needs.review-2-p.outputs.gemini_failure)) ||
+        (needs.prepare.outputs.reviewer_3 == 'gemini' && ((inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.review-3-s.outputs.gemini_failure || needs.review-3-p.outputs.gemini_failure)) ||
+        (needs.prepare.outputs.reviewer_4 == 'gemini' && ((inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.review-4-s.outputs.gemini_failure || needs.review-4-p.outputs.gemini_failure)) || '' }}
     secrets:
       REVIEWER_APP_PRIVATE_KEY: ${{ secrets.REVIEWER_APP_PRIVATE_KEY }}

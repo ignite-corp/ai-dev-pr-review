@@ -167,6 +167,16 @@ on:
         required: false
         default: ""
         description: "Non-empty when the caller skipped the review on purpose: the job then only reports this text and passes (AT-3119)"
+      review_mode:
+        type: string
+        required: false
+        default: ""
+        description: "Optional parallel or sequential; invalid nonempty inputs fail this job before posting. Empty uses REVIEW_MODE, then parallel"
+      allow_auto_approve:
+        type: string
+        required: false
+        default: ""
+        description: "Optional true or false; invalid nonempty inputs fail this job before posting. Set false to disable formal verdict reviews; cannot enable them when ALLOW_AUTO_APPROVE is off"
     secrets:
       REVIEWER_APP_PRIVATE_KEY:
         required: false
@@ -215,6 +225,22 @@ jobs:
       reviewers_responded_count: ${{ steps.aggregate.outputs.reviewers_responded_count }}
       folded_findings_count: ${{ steps.aggregate.outputs.folded_findings_count }}
     steps:
+      # This workflow can also be called without prepare (AT-3981).
+      # Validate before the skip notice or any PR verdict can be posted.
+      - name: Validate aggregate setting overrides
+        env:
+          REVIEW_MODE_INPUT: ${{ inputs.review_mode }}
+          AUTO_APPROVE_INPUT: ${{ inputs.allow_auto_approve }}
+        run: |
+          case "$REVIEW_MODE_INPUT" in
+            ''|parallel|sequential) ;;
+            *) echo "::error::Invalid review_mode input (must be parallel or sequential)"; exit 1 ;;
+          esac
+          case "$AUTO_APPROVE_INPUT" in
+            ''|true|false) ;;
+            *) echo "::error::Invalid allow_auto_approve input (must be true or false)"; exit 1 ;;
+          esac
+
       # A skip by design (AT-3119): this job must still run and pass, because
       # its check is the required one and a job that does not run reports
       # none. Every step below that does review work carries
@@ -618,7 +644,7 @@ jobs:
           MAJOR_CONSENSUS_OVERLAP: ${{ vars.MAJOR_CONSENSUS_OVERLAP || '0.3' }}
           DEPENDABOT_MAJOR_CONSENSUS_OVERLAP: ${{ vars.DEPENDABOT_MAJOR_CONSENSUS_OVERLAP || '0.5' }}
           MAJOR_CONSENSUS_MIN: ${{ vars.MAJOR_CONSENSUS_MIN || '2' }}
-          REVIEW_MODE: ${{ vars.REVIEW_MODE || 'parallel' }}
+          REVIEW_MODE: ${{ inputs.review_mode || vars.REVIEW_MODE || 'parallel' }}
           # The posting step's dedup threshold, read here too: a re-raised
           # major is matched to its earlier thread with the same matcher, so
           # both must score at one threshold (AT-2843).
@@ -644,7 +670,8 @@ jobs:
           REVIEWER_FAILURE_GEMINI: ${{ inputs.gemini_failure }}
           # Killswitch: set repo var ALLOW_AUTO_APPROVE=true to enable auto-approve.
           # Default false -- operators can flip without editing workflow YAML.
-          ALLOW_AUTO_APPROVE: ${{ vars.ALLOW_AUTO_APPROVE || 'false' }}
+          # A caller may narrow that permission, never enable it (AT-3981).
+          ALLOW_AUTO_APPROVE: ${{ inputs.allow_auto_approve == 'false' && 'false' || vars.ALLOW_AUTO_APPROVE || 'false' }}
           # Merge block: set BLOCK_MERGE_ON_VERDICT=true (org var, a repo var
           # overrides it) to fail this job, after the verdict is posted, on
           # Changes Requested or an approval withheld (AT-3114). Default false.

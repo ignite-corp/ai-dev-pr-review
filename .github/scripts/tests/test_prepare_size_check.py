@@ -48,7 +48,8 @@ REPO = "ignite-corp/ai-dev-pr-review"
 _EXPRESSION = re.compile(r"\$\{\{(.+?)\}\}")
 # `vars.NAME || 'default'`: GitHub yields the default when the var is unset.
 _VAR_OR_DEFAULT = re.compile(
-    r"^vars\.(?P<name>[A-Z_][A-Z0-9_]*)\s*\|\|\s*'(?P<default>[^']*)'$"
+    r"^(?:inputs\.(?P<input>[a-z_]+)\s*\|\|\s*)?"
+    r"vars\.(?P<name>[A-Z_][A-Z0-9_]*)\s*\|\|\s*'(?P<default>[^']*)'$"
 )
 
 
@@ -60,7 +61,9 @@ def _step() -> dict[str, Any]:
     raise AssertionError(f"step not found in {WORKFLOW.name}: {STEP_NAME}")
 
 
-def _render(text: str, repo_vars: dict[str, str]) -> str:
+def _render(
+    text: str, repo_vars: dict[str, str], inputs: dict[str, str] | None = None
+) -> str:
     """Evaluate the step's expressions as a run with `repo_vars` would.
 
     Unmapped expressions raise, so a new one cannot silently become "".
@@ -77,7 +80,11 @@ def _render(text: str, repo_vars: dict[str, str]) -> str:
             return fixed[expression]
         var = _VAR_OR_DEFAULT.match(expression)
         if var:
-            return repo_vars.get(var.group("name")) or var.group("default")
+            return (
+                (inputs or {}).get(var.group("input"), "")
+                or repo_vars.get(var.group("name"))
+                or var.group("default")
+            )
         raise AssertionError(f"unmapped workflow expression: {expression}")
 
     return _EXPRESSION.sub(replace, text)
@@ -111,7 +118,12 @@ def _write_gh_stub(tmp_path: Path) -> Path:
 
 
 def _run(
-    tmp_path: Path, *, additions: int, deletions: int, repo_vars: dict[str, str]
+    tmp_path: Path,
+    *,
+    additions: int,
+    deletions: int,
+    repo_vars: dict[str, str],
+    inputs: dict[str, str] | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], dict[str, str], str | None]:
     """Run the step; return (process, step outputs, posted comment or None)."""
     step = _step()
@@ -128,9 +140,9 @@ def _run(
         "LENS_TARGET_REPOSITORY": REPO,
     }
     for key, value in step["env"].items():
-        env[key] = _render(str(value), repo_vars)
+        env[key] = _render(str(value), repo_vars, inputs)
     result = subprocess.run(
-        ["bash", "-e", "-o", "pipefail", "-c", _render(step["run"], repo_vars)],
+        ["bash", "-e", "-o", "pipefail", "-c", _render(step["run"], repo_vars, inputs)],
         env=env,
         cwd=tmp_path,
         capture_output=True,
@@ -146,6 +158,72 @@ def _run(
 
 
 # ------------------------------------------------------------ combined path
+
+
+def test_size_input_overrides_the_callers_limit_in_the_actual_step(tmp_path):
+    result, outputs, posted = _run(
+        tmp_path,
+        additions=3500,
+        deletions=0,
+        repo_vars={"PR_SIZE_LIMIT": "3000"},
+        inputs={"pr_size_limit": "5000"},
+    )
+    assert result.returncode == 0, result.stderr
+    assert outputs["skip"] == "false"
+    assert outputs["limit"] == "5000"
+    assert posted is None
+
+
+def test_empty_size_input_keeps_the_callers_limit(tmp_path):
+    result, outputs, _ = _run(
+        tmp_path,
+        additions=3500,
+        deletions=0,
+        repo_vars={"PR_SIZE_LIMIT": "3000"},
+        inputs={"pr_size_limit": ""},
+    )
+    assert result.returncode == 0, result.stderr
+    assert outputs["skip"] == "true"
+    assert outputs["limit"] == "3000"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "not-an-integer",
+        "$(touch owned)",
+        "'\"; touch owned; #",
+        "12\n::warning::forged",
+    ],
+)
+def test_invalid_size_input_fails_without_becoming_shell_code(tmp_path, value):
+    result, outputs, posted = _run(
+        tmp_path,
+        additions=10,
+        deletions=0,
+        repo_vars={"PR_SIZE_LIMIT": "3000"},
+        inputs={"pr_size_limit": value},
+    )
+    assert result.returncode == 1
+    assert "Invalid PR_SIZE_LIMIT" in result.stdout
+    assert value not in result.stdout
+    assert "::warning::forged" not in result.stdout
+    assert outputs == {}
+    assert posted is None
+    assert not (tmp_path / "owned").exists()
+
+
+def test_size_input_is_the_fallback_without_replacing_an_axis_limit(tmp_path):
+    result, outputs, _ = _run(
+        tmp_path,
+        additions=2000,
+        deletions=4500,
+        repo_vars={"PR_SIZE_LIMIT": "3000", "PR_SIZE_LIMIT_ADDITIONS": "1000"},
+        inputs={"pr_size_limit": "5000"},
+    )
+    assert result.returncode == 0, result.stderr
+    assert outputs["skip"] == "true"
+    assert outputs["exceeded"] == "PR_SIZE_LIMIT_ADDITIONS"
 
 
 def test_only_pr_size_limit_keeps_the_combined_gate_byte_identical(tmp_path):

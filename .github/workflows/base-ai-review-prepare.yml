@@ -11,6 +11,21 @@ on:
       pr_number:
         type: string
         required: false
+      pr_size_limit:
+        description: "Combined size limit override; empty uses PR_SIZE_LIMIT, then 3000. Per-axis variables keep their precedence"
+        type: string
+        required: false
+        default: ""
+      review_mode:
+        description: "Optional parallel or sequential; invalid nonempty inputs fail prepare. Empty preserves REVIEW_MODE"
+        type: string
+        required: false
+        default: ""
+      allow_auto_approve:
+        description: "Optional true or false; invalid nonempty inputs fail prepare. Set false to disable formal verdict reviews without enabling a disabled ALLOW_AUTO_APPROVE variable"
+        type: string
+        required: false
+        default: ""
       code-review-system-prompt-path:
         description: "Path (in caller repo) to the per-repo system prompt md file"
         required: false
@@ -461,6 +476,24 @@ jobs:
           token: ${{ github.token }}
           persist-credentials: false
 
+      - name: Validate review mode override
+        env:
+          REVIEW_MODE_INPUT: ${{ inputs.review_mode }}
+        run: |
+          case "$REVIEW_MODE_INPUT" in
+            ''|parallel|sequential) ;;
+            *) echo "::error::Invalid review_mode input (must be parallel or sequential)"; exit 1 ;;
+          esac
+
+      - name: Validate auto-approve override
+        env:
+          AUTO_APPROVE_INPUT: ${{ inputs.allow_auto_approve }}
+        run: |
+          case "$AUTO_APPROVE_INPUT" in
+            ''|true|false) ;;
+            *) echo "::error::Invalid allow_auto_approve input (must be true or false)"; exit 1 ;;
+          esac
+
       - name: Validate PR number
         env:
           PR_NUMBER: ${{ inputs.pr_number || github.event.pull_request.number }}
@@ -474,7 +507,7 @@ jobs:
         id: size-check
         env:
           GH_TOKEN: ${{ steps.target_token.outputs.token || github.token }}
-          PR_SIZE_LIMIT: ${{ vars.PR_SIZE_LIMIT || '3000' }}
+          PR_SIZE_LIMIT: ${{ inputs.pr_size_limit || vars.PR_SIZE_LIMIT || '3000' }}
           # Per-axis limits (AT-3052), unset by default. Setting either one
           # drops the combined check; an axis whose own var is unset is
           # checked against PR_SIZE_LIMIT instead.
@@ -492,7 +525,7 @@ jobs:
         run: |
           export GITHUB_REPOSITORY="${LENS_TARGET_REPOSITORY:?missing resolved target repository}"
           if ! [[ "$PR_SIZE_LIMIT" =~ ^[0-9]+$ ]]; then
-            echo "::error::Invalid PR_SIZE_LIMIT: $PR_SIZE_LIMIT (must be integer)"
+            echo "::error::Invalid PR_SIZE_LIMIT (must be integer)"
             exit 1
           fi
           for NAME in PR_SIZE_LIMIT_ADDITIONS PR_SIZE_LIMIT_DELETIONS; do

@@ -33,10 +33,12 @@ _ORCHESTRATOR = (
 )
 
 _PARALLEL_CONDITION = (
-    "vars.REVIEW_MODE != 'sequential' && needs.prepare.outputs.skip == 'false'"
+    "(inputs.review_mode || vars.REVIEW_MODE || 'parallel') != 'sequential' "
+    "&& needs.prepare.outputs.skip == 'false'"
 )
 _SEQUENTIAL_HEAD_CONDITION = (
-    "vars.REVIEW_MODE == 'sequential' && needs.prepare.outputs.skip == 'false'"
+    "(inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' "
+    "&& needs.prepare.outputs.skip == 'false'"
 )
 
 
@@ -69,6 +71,7 @@ def _evaluate(
     *,
     cancelled: bool = False,
     mode: str = "sequential",
+    mode_input: str = "",
     prepare_skip: str = "false",
     needs: dict[str, Job] | None = None,
 ) -> bool:
@@ -90,6 +93,7 @@ def _evaluate(
     expr = expr.replace("!cancelled()", " (not cancelled) ")
     expr = expr.replace("&&", " and ").replace("||", " or ")
     expr = expr.replace("vars.REVIEW_MODE", " mode ")
+    expr = expr.replace("inputs.review_mode", " mode_input ")
     expr = expr.replace("needs.prepare.outputs.skip", " prepare_skip ")
     expr = re.sub(r"needs\.([\w-]+)\.result", r' jobs["\1"].result ', expr)
     expr = re.sub(
@@ -101,7 +105,7 @@ def _evaluate(
         expr,
     )
     leftovers = re.findall(
-        r"needs\.|vars\.|!(?!=)|always\(\)|success\(\)|failure\(\)", expr
+        r"needs\.|vars\.|inputs\.|!(?!=)|always\(\)|success\(\)|failure\(\)", expr
     )
     assert not leftovers, f"unsupported token(s) {leftovers} in {condition!r}"
     return bool(
@@ -111,6 +115,7 @@ def _evaluate(
             {
                 "cancelled": cancelled,
                 "mode": mode,
+                "mode_input": mode_input,
                 "prepare_skip": prepare_skip,
                 "jobs": jobs,
             },

@@ -99,6 +99,249 @@ def slot_values(names: tuple[str, ...], mode: str) -> dict[str, Any]:
     }
 
 
+@pytest.mark.parametrize(
+    ("name", "nested"),
+    [
+        ("review_mode", "aggregate"),
+        ("review_mode", "prepare"),
+        ("pr_size_limit", "prepare"),
+        ("allow_auto_approve", "aggregate"),
+        ("allow_auto_approve", "prepare"),
+    ],
+)
+def test_optional_settings_reach_the_workflow_that_reads_them(
+    name: str, nested: str
+) -> None:
+    orchestrator = workflow("base-ai-review-orchestrator")
+    for document in (orchestrator, workflow(f"base-ai-review-{nested}")):
+        declared = document[True]["workflow_call"]["inputs"][name]
+        assert declared["type"] == "string"
+        assert declared["required"] is False
+        assert declared["default"] == ""
+    assert orchestrator["jobs"][nested]["with"][name] == f"${{{{ inputs.{name} }}}}"
+
+
+@pytest.mark.parametrize("variable", ["", "parallel", "sequential"])
+@pytest.mark.parametrize("override", ["", "parallel", "sequential"])
+def test_mode_override_selects_jobs_and_aggregate_consistently(
+    variable: str, override: str
+) -> None:
+    jobs = workflow("base-ai-review-orchestrator")["jobs"]
+    values = slot_values(DEFAULT, variable)
+    values["inputs.review_mode"] = override
+    effective = override or variable or "parallel"
+    for i in range(1, 5):
+        for suffix in ("p", "s"):
+            values[f"needs.review-{i}-{suffix}.result"] = f"{suffix}-slot-{i}"
+            values[f"needs.review-{i}-{suffix}.outputs.early_exit"] = "false"
+            for provider in ALL:
+                values[f"needs.review-{i}-{suffix}.outputs.{provider}_failure"] = (
+                    f"{suffix}-{provider}-{i}"
+                )
+            selected = bool(evaluate(jobs[f"review-{i}-{suffix}"]["if"], values))
+            assert selected is (i <= len(DEFAULT) and suffix == effective[0])
+    for i, provider in enumerate(DEFAULT, 1):
+        assert evaluate(jobs["aggregate"]["with"][f"{provider}_result"], values) == (
+            f"{effective[0]}-slot-{i}"
+        )
+        assert evaluate(jobs["aggregate"]["with"][f"{provider}_failure"], values) == (
+            f"{effective[0]}-{provider}-{i}"
+        )
+    forwarded = evaluate(jobs["aggregate"]["with"]["review_mode"], values)
+    assert (
+        evaluate(
+            step("Aggregate and post verdict", "aggregate")["env"]["REVIEW_MODE"],
+            {"inputs.review_mode": forwarded, "vars.REVIEW_MODE": variable},
+        )
+        == effective
+    )
+
+
+@pytest.mark.parametrize("value", ["", "parallel", "sequential"])
+def test_valid_mode_override_can_finish_prepare(tmp_path: Path, value: str) -> None:
+    validation = step("Validate review mode override", "prepare")
+    assert validation["env"]["REVIEW_MODE_INPUT"] == "${{ inputs.review_mode }}"
+    result = shell(validation["run"], tmp_path, {"REVIEW_MODE_INPUT": value})
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    "value", ["other", "PARALLEL", "$(touch owned)", "parallel\n::error::injected"]
+)
+def test_invalid_mode_override_fails_prepare_without_interpolation(
+    tmp_path: Path, value: str
+) -> None:
+    validation = step("Validate review mode override", "prepare")
+    result = shell(validation["run"], tmp_path, {"REVIEW_MODE_INPUT": value})
+    assert result.returncode == 1
+    assert "Invalid review_mode input" in result.stdout
+    assert value not in result.stdout
+    assert not (tmp_path / "owned").exists()
+
+
+@pytest.mark.parametrize("variable", ["", "false", "true"])
+@pytest.mark.parametrize("override", ["", "false", "true"])
+def test_auto_approve_override_cannot_enable_a_disabled_posting_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variable: str, override: str
+) -> None:
+    jobs = workflow("base-ai-review-orchestrator")["jobs"]
+    validation = step("Validate auto-approve override", "prepare")
+    assert validation["env"]["AUTO_APPROVE_INPUT"] == "${{ inputs.allow_auto_approve }}"
+    validation_result = shell(
+        validation["run"], tmp_path, {"AUTO_APPROVE_INPUT": override}
+    )
+    assert validation_result.returncode == 0, validation_result.stderr
+    forwarded = evaluate(
+        jobs["aggregate"]["with"]["allow_auto_approve"],
+        {"inputs.allow_auto_approve": override},
+    )
+    effective = evaluate(
+        step("Aggregate and post verdict", "aggregate")["env"]["ALLOW_AUTO_APPROVE"],
+        {"inputs.allow_auto_approve": forwarded, "vars.ALLOW_AUTO_APPROVE": variable},
+    )
+    monkeypatch.setenv("ALLOW_AUTO_APPROVE", effective)
+    monkeypatch.setenv("PR_NUMBER", "42")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "example/repository")
+    monkeypatch.setattr(
+        aggregate_reviews, "_fold_prior_round_items", lambda *a, **k: []
+    )
+    comment = Mock(return_value=True)
+    review = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+    monkeypatch.setattr(aggregate_reviews, "_post_comment", comment)
+    monkeypatch.setattr(aggregate_reviews, "_submit_review", review)
+    assert aggregate_reviews.post_verdict(
+        "Clean review",
+        "approve",
+        comment_only=aggregate_reviews._is_comment_only(),
+        unreviewed_majors=0,
+    )
+    enabled = variable == "true" and override != "false"
+    assert review.called is enabled
+    assert comment.called is not enabled
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "flase",
+        "no",
+        "0",
+        "off",
+        "FALSE",
+        "TRUE",
+        " false",
+        "$(touch owned)",
+        "'\"; touch owned; #",
+        "false\n::warning::forged",
+    ],
+)
+def test_invalid_auto_approve_override_blocks_prepare_without_echoing_input(
+    tmp_path: Path, value: str
+) -> None:
+    validation = step("Validate auto-approve override", "prepare")
+    assert "inputs.allow_auto_approve" not in validation["run"]
+    result = shell(validation["run"], tmp_path, {"AUTO_APPROVE_INPUT": value})
+    assert result.returncode == 1
+    assert result.stdout == (
+        "::error::Invalid allow_auto_approve input (must be true or false)\n"
+    )
+    assert "::warning::forged" not in result.stdout
+    assert not (tmp_path / "owned").exists()
+
+
+def run_direct_aggregate_settings(
+    tmp_path: Path, mode: str, approval: str, variable: str = "true"
+) -> subprocess.CompletedProcess[str]:
+    """Execute the workflow guard and its real posting command with a local sink."""
+    steps = workflow("base-ai-review-aggregate")["jobs"]["aggregate"]["steps"]
+    guard = next(
+        (s for s in steps if s.get("name") == "Validate aggregate setting overrides"),
+        {},
+    )
+    post = step("Aggregate and post verdict", "aggregate")
+    sink = tmp_path / ".ai-dev-pr-review/.github/scripts/aggregate_reviews.py"
+    sink.parent.mkdir(parents=True)
+    sink.write_text(
+        "from pathlib import Path\nimport os\n"
+        "Path('posting-command-ran').write_text(os.environ['ALLOW_AUTO_APPROVE'])\n"
+    )
+    return shell(
+        str(guard.get("run", "")) + "\n" + post["run"],
+        tmp_path,
+        {
+            "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"],
+            "REVIEW_MODE_INPUT": mode,
+            "AUTO_APPROVE_INPUT": approval,
+            "LENS_TARGET_REPOSITORY": "example/repository",
+            "ALLOW_AUTO_APPROVE": evaluate(
+                post["env"]["ALLOW_AUTO_APPROVE"],
+                {
+                    "inputs.allow_auto_approve": approval,
+                    "vars.ALLOW_AUTO_APPROVE": variable,
+                },
+            ),
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "approval"),
+    [
+        ("sequental", ""),
+        ("PARALLEL", ""),
+        ("$(touch owned)", ""),
+        ("parallel\n::warning::forged", ""),
+        ("", "flase"),
+        ("", "no"),
+        ("", "0"),
+        ("", "off"),
+        ("", "FALSE"),
+        ("", "'\"; touch owned; #"),
+        ("", "false\n::warning::forged"),
+    ],
+)
+def test_invalid_direct_aggregate_input_cannot_reach_posting(
+    tmp_path: Path, mode: str, approval: str
+) -> None:
+    result = run_direct_aggregate_settings(tmp_path, mode, approval)
+    assert result.returncode == 1
+    name, values = (
+        ("review_mode", "parallel or sequential")
+        if mode
+        else ("allow_auto_approve", "true or false")
+    )
+    assert result.stdout == f"::error::Invalid {name} input (must be {values})\n"
+    assert not (tmp_path / "posting-command-ran").exists()
+    assert not (tmp_path / "owned").exists()
+
+
+@pytest.mark.parametrize("mode", ["", "parallel", "sequential"])
+@pytest.mark.parametrize("approval", ["", "true", "false"])
+@pytest.mark.parametrize("variable", ["false", "true"])
+def test_valid_direct_aggregate_input_preserves_posting_permission(
+    tmp_path: Path, mode: str, approval: str, variable: str
+) -> None:
+    result = run_direct_aggregate_settings(tmp_path, mode, approval, variable)
+    assert result.returncode == 0, result.stderr
+    expected = "false" if approval == "false" else variable
+    assert (tmp_path / "posting-command-ran").read_text() == expected
+
+
+def test_aggregate_guards_inputs_before_every_posting_step() -> None:
+    steps = workflow("base-ai-review-aggregate")["jobs"]["aggregate"]["steps"]
+    guard = steps[0]
+    assert guard["name"] == "Validate aggregate setting overrides"
+    assert "if" not in guard
+    assert guard["env"] == {
+        "REVIEW_MODE_INPUT": "${{ inputs.review_mode }}",
+        "AUTO_APPROVE_INPUT": "${{ inputs.allow_auto_approve }}",
+    }
+    assert "inputs." not in guard["run"]
+    for name in ("Report a skip by design", "Aggregate and post verdict"):
+        condition = step(name, "aggregate")["if"]
+        assert not re.search(r"\b(always|success|failure|cancelled)\s*\(", condition)
+
+
 @pytest.mark.parametrize("size", range(1, 5))
 def test_every_supported_order_dispatches_exactly_its_selected_slots(
     tmp_path: Path, size: int
