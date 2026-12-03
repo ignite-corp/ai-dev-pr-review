@@ -65,7 +65,10 @@ _SKIP_GUARD = "inputs.skip_reason == ''"
 #     without a skip.
 #   - the reviewer mint runs only when `Check reviewer App key present`,
 #     which is guarded, reported a key.
+#   - setting validation checks only explicit inputs, including on a skip;
+#     empty defaults pass without reading review artifacts or posting.
 _UNGUARDED = {
+    "Validate aggregate setting overrides",
     "Resolve review target",
     "Mint target App token",
     "Mint reviewer App token",
