@@ -1627,8 +1627,7 @@ def reviewer_env(
     env["EXISTING_COMMENTS"] = existing
     if config.path is not None:
         env[CONFIG_PATH_ENV] = str(config.path.resolve())
-    if name != "copilot":
-        env[f"{name.upper()}_MODEL"] = config.get(f"{name.upper()}_MODEL")
+    env[f"{name.upper()}_MODEL"] = config.get(f"{name.upper()}_MODEL")
     # Computed from the env that was actually built, not from `allowed`, so
     # a name the driver sets here is never reported as withheld and the
     # line cannot drift from what the child receives.
@@ -1701,9 +1700,6 @@ def print_run_identity(
     """
     parts: list[str] = []
     for name in reviewers:
-        if name == "copilot":
-            parts.append("copilot=auto (fixed)")
-            continue
         key = f"{name.upper()}_MODEL"
         source = "operator" if config.is_overridden(key) else "workflow default"
         parts.append(f"{name}={config.get(key)} ({source})")

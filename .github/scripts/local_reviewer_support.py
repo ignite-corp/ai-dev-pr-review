@@ -179,7 +179,7 @@ REVIEWER_ENV_EXTRA: dict[str, tuple[str, ...]] = {
     # Both read by name in review_gemini.py -- that module already decides
     # gemini authenticates with this key, so forwarding it decides nothing.
     "gemini": ("GOOGLE_AI_API_KEY", "GEMINI_MAX_OUTPUT_TOKENS"),
-    "copilot": ("COPILOT_GITHUB_TOKEN", "COPILOT_CLI_PATH"),
+    "copilot": ("COPILOT_GITHUB_TOKEN", "COPILOT_CLI_PATH", "COPILOT_MODEL"),
 }
 ENV_NAME_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
 

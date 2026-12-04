@@ -632,6 +632,7 @@ def test_missing_account_credential_runs_real_adapter_and_normalizes_failure(
         (tmp_path / name).write_text("raise RuntimeError('PR module executed')")
     run = step("Run Copilot review")
     assert run["env"]["COPILOT_GITHUB_TOKEN"] == "${{ secrets.COPILOT_GITHUB_TOKEN }}"
+    assert run["env"]["COPILOT_MODEL"] == "${{ vars.COPILOT_MODEL || 'auto' }}"
     assert not any(
         key in run["env"]
         for key in ("GH_TOKEN", "GITHUB_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY")

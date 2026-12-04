@@ -1861,6 +1861,7 @@ jobs:
         timeout-minutes: 10
         env:
           COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
+          COPILOT_MODEL: ${{ vars.COPILOT_MODEL || 'auto' }}
           COPILOT_CLI_PATH: ${{ runner.temp }}/lens-copilot-cli/copilot
           THREAD_COUNT: ${{ steps.load-threads.outputs.thread_count }}
           EXISTING_COMMENTS: ${{ steps.load-threads.outputs.existing_comments }}

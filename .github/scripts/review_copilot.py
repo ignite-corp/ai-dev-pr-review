@@ -34,6 +34,13 @@ REVIEW_TIMEOUT = 300
 CONTROL_TIMEOUT = 5
 
 
+def configured_model() -> str:
+    model = os.environ.get("COPILOT_MODEL", "").strip() or "auto"
+    if not MODEL_ID_RE.fullmatch(model):
+        raise ReviewFailure("review_failed:session")
+    return model
+
+
 class ReviewIssue(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
@@ -259,7 +266,7 @@ async def require_included_quota(client: CopilotClient, token: str) -> None:
 
 
 async def run_review(
-    prompt: str, token: str, cli: str, root: Path, models: set[str]
+    prompt: str, token: str, cli: str, root: Path, models: set[str], model: str = "auto"
 ) -> Review:
     env = isolated_env(root)
     with stage(ReviewFailure("review_failed:start")):
@@ -292,7 +299,7 @@ async def run_review(
 
             with stage(ReviewFailure("review_failed:session")):
                 session = await client.create_session(
-                    model="auto",
+                    model=model,
                     available_tools=[],
                     tools=[],
                     on_permission_request=lambda _request, _invocation: (
@@ -348,7 +355,9 @@ def main() -> None:
     payload: dict[str, object]
     interrupted = False
     failure_code = ""
+    model = "unknown"
     try:
+        model = configured_model()
         token = os.environ.get("COPILOT_GITHUB_TOKEN", "").strip()
         cli = os.environ.get("COPILOT_CLI_PATH", "")
         if not token:
@@ -361,7 +370,7 @@ def main() -> None:
         )
         with tempfile.TemporaryDirectory(prefix="copilot-review-") as directory:
             review = asyncio.run(
-                run_review(prompt, token, cli, Path(directory), models)
+                run_review(prompt, token, cli, Path(directory), models, model)
             )
         payload = review.model_dump()
     except (Exception, asyncio.CancelledError, KeyboardInterrupt) as exc:
@@ -383,7 +392,7 @@ def main() -> None:
         # the payload and step output keep the fixed code.
         detail = f" ({exception_detail(cause)})" if cause is not None else ""
         print(f"::warning::Copilot review failed: {reason}{detail}", file=sys.stderr)
-    payload["requested_model"] = "auto"
+    payload["requested_model"] = model
     payload[ACTUAL_MODELS_FIELD] = sanitize(list(models))
     write_verdict_json(REVIEW_FILE, payload, indent=2)
     step_output = os.environ.get("GITHUB_OUTPUT", "")
