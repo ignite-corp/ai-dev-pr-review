@@ -43,6 +43,7 @@ def _no_ambient_step_output(monkeypatch):
     # main() appends its failure code to $GITHUB_OUTPUT (AT-3487); under CI
     # that is the pytest step's own output file, which no test may write.
     monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    monkeypatch.delenv("COPILOT_MODEL", raising=False)
 
 
 @pytest.fixture
@@ -1051,3 +1052,69 @@ def test_quota_message_before_send_keeps_its_stage_code(client, monkeypatch, tmp
     payload, written = _run_main(monkeypatch, tmp_path)
     assert payload["error"] == "review_failed:session"
     assert written == ["failure_code=review_failed:session"]
+
+
+@pytest.mark.parametrize("configured", [None, "", "   ", "gpt-5-mini"])
+def test_main_uses_configured_model_and_records_observed_model(
+    monkeypatch, tmp_path, client, configured
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("COPILOT_GITHUB_TOKEN", "explicit")
+    if configured is not None:
+        monkeypatch.setenv("COPILOT_MODEL", configured)
+    (tmp_path / "context.md").write_text("context")
+    (tmp_path / "pr.diff").write_text("diff")
+    _, instance, session = client
+
+    async def respond(*_args, **_kwargs):
+        on_event = instance.create_session.call_args.kwargs["on_event"]
+        on_event(SimpleNamespace(data=AssistantUsageData(model="observed-model")))
+        return adapter.Review(**EMPTY_REVIEW)
+
+    session.send_and_wait_typed.side_effect = respond
+    adapter.main()
+    requested = configured.strip() if configured and configured.strip() else "auto"
+    instance.create_session.assert_awaited_once()
+    assert instance.create_session.call_args.kwargs["model"] == requested
+    session.send_and_wait_typed.assert_awaited_once()
+    payload = json.loads((tmp_path / adapter.REVIEW_FILE).read_text())
+    assert payload["status"] == "ok"
+    assert payload["requested_model"] == requested
+    assert payload["actual_models"] == ["observed-model"]
+
+
+def test_rejected_explicit_model_is_not_retried_as_auto(monkeypatch, tmp_path, client):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("COPILOT_GITHUB_TOKEN", "explicit")
+    monkeypatch.setenv("COPILOT_MODEL", "unavailable-model")
+    (tmp_path / "context.md").write_text("context")
+    (tmp_path / "pr.diff").write_text("diff")
+    _, instance, session = client
+    instance.create_session.side_effect = RuntimeError("model not available SECRET")
+    adapter.main()
+    instance.create_session.assert_awaited_once()
+    assert instance.create_session.call_args.kwargs["model"] == "unavailable-model"
+    session.send_and_wait_typed.assert_not_awaited()
+    payload = json.loads((tmp_path / adapter.REVIEW_FILE).read_text())
+    assert payload["status"] == "failed"
+    assert payload["error"] == "review_failed:session"
+    assert payload["requested_model"] == "unavailable-model"
+    assert payload["actual_models"] == ["unknown"]
+    assert "SECRET" not in json.dumps(payload)
+
+
+@pytest.mark.parametrize(
+    "model", ["bad\n::warning::injection", "x" * 129, "$(command)"]
+)
+def test_invalid_model_is_not_echoed_or_sent(
+    monkeypatch, tmp_path, client, capsys, model
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("COPILOT_MODEL", model)
+    constructor, _, _ = client
+    adapter.main()
+    constructor.assert_not_called()
+    payload = json.loads((tmp_path / adapter.REVIEW_FILE).read_text())
+    assert payload["error"] == "review_failed:session"
+    assert payload["requested_model"] == "unknown"
+    assert model not in json.dumps(payload) + str(capsys.readouterr())

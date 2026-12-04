@@ -29,9 +29,10 @@ For a local pipeline run, export both `COPILOT_GITHUB_TOKEN` and
 `COPILOT_CLI_PATH`, then select Copilot with
 `REVIEWERS='["copilot","claude","codex","gemini"]'` before invoking
 `review_pr_local.py` as described in [local review](local-review.md).
-The driver reads neither Copilot value from the settings file and never
-discovers login files or provisions credentials. Both names are reserved from
-other reviewers even when named in general passthrough. Before any executable
+The driver reads neither credential/runtime value from the settings file and
+never discovers login files or provisions credentials. Those names and
+`COPILOT_MODEL` are reserved from other reviewers even when named in general
+passthrough. Before any executable
 or version probe starts, the driver rejects relative paths, paths anywhere in
 the per-PR run directory (including its clone, review worktree, and artifacts),
 and outside symlinks resolving into that directory. The adapter is launched
@@ -63,10 +64,25 @@ failed within seconds could not say which stage broke. For the SDK's
 it is an `int` in the 32-bit range, otherwise as `code=unknown`. The error's
 message and data are never printed. Like the class name, the code stays out
 of the verdict file and the step output.
-`requested_model` records `auto`; `actual_models` records sanitized model IDs
-from SDK usage events, or `unknown` when the service supplies no such event.
+`requested_model` records the effective requested model; `actual_models` records
+sanitized model IDs from SDK usage events, or `unknown` when the service supplies
+no such event.
 
-The model is fixed to Auto. Each invocation sends at most one review request,
+Set the `COPILOT_MODEL` Actions variable at the caller repository or organization
+level, as for `GEMINI_MODEL`; GitHub gives a repository variable precedence over
+an organization variable. The central runner uses its own repository context,
+not the target repository's variables. An absent or blank value defaults to
+`auto`. The source local driver uses the existing model-setting precedence:
+process environment, settings file, then the workflow default. A direct adapter
+invocation reads `COPILOT_MODEL` from its process environment. Model IDs must
+match the same bounded syntax used for actual model metadata; invalid IDs fail
+with `review_failed:session` and `requested_model: unknown`, without echoing the input.
+An explicit model ID is passed to the SDK unchanged after trimming surrounding
+whitespace. Account access and model-specific billing remain provider-controlled;
+selecting a model does not grant access or guarantee a lower charge. A rejected
+model fails at the existing stage and is never retried as Auto.
+
+Each invocation sends at most one review request,
 after checking that the explicit credential is authenticated and that each
 quota bucket it checks either has included requests remaining or allows
 overage. It checks the `chat` bucket, which must be present, and the

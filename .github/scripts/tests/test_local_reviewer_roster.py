@@ -312,9 +312,10 @@ def test_copilot_names_are_reserved_even_under_general_passthrough(
 ) -> None:
     monkeypatch.setenv("COPILOT_GITHUB_TOKEN", "test-account-token")
     monkeypatch.setenv("COPILOT_CLI_PATH", "/operator/copilot")
+    monkeypatch.setenv("COPILOT_MODEL", "operator-model")
     monkeypatch.setenv("OPENAI_API_KEY", "operator-existing-passthrough")
     cfg = config(
-        LENS_REVIEWER_ENV_PASSTHROUGH="COPILOT_GITHUB_TOKEN,COPILOT_CLI_PATH,OPENAI_API_KEY"
+        LENS_REVIEWER_ENV_PASSTHROUGH="COPILOT_GITHUB_TOKEN,COPILOT_CLI_PATH,COPILOT_MODEL,OPENAI_API_KEY"
     )
     for name in DEFAULT_REVIEWERS:
         allowed = reviewer_env_allowlist(name, cfg)
@@ -323,11 +324,12 @@ def test_copilot_names_are_reserved_even_under_general_passthrough(
             "COPILOT_GITHUB_TOKEN" not in allowed and "COPILOT_CLI_PATH" not in allowed
         )
         assert "COPILOT_GITHUB_TOKEN" not in env and "COPILOT_CLI_PATH" not in env
+        assert "COPILOT_MODEL" not in env
         assert env["OPENAI_API_KEY"] == "operator-existing-passthrough"
     env = driver.reviewer_env("copilot", cfg, "0", "")
     assert env["COPILOT_GITHUB_TOKEN"] == "test-account-token"
     assert env["COPILOT_CLI_PATH"] == "/operator/copilot"
-    assert "COPILOT_MODEL" not in env
+    assert env["COPILOT_MODEL"] == "operator-model"
 
 
 @pytest.mark.parametrize("failure", ["pre-review", "size", "prepare", "review"])
@@ -494,3 +496,19 @@ def test_copilot_artifacts_from_pr_are_removed_before_dispatch(
     driver.clean_artifacts(work)
     assert not (work / "review-copilot.json").exists()
     assert not (work / "copilot-review.log").exists()
+
+
+@pytest.mark.parametrize("model", [None, "", "configured-model"])
+def test_local_copilot_model_uses_existing_config_precedence(
+    monkeypatch, capsys, model
+):
+    monkeypatch.delenv("COPILOT_MODEL", raising=False)
+    cfg = config(COPILOT_MODEL="settings-model")
+    if model is not None:
+        monkeypatch.setenv("COPILOT_MODEL", model)
+    expected = "settings-model" if model is None else model
+    assert driver.reviewer_env("copilot", cfg, "0", "")["COPILOT_MODEL"] == expected
+    driver.print_run_identity(cfg, ("copilot",))
+    assert f"copilot={expected} (operator)" in capsys.readouterr().out
+    monkeypatch.delenv("COPILOT_MODEL", raising=False)
+    assert driver.reviewer_env("copilot", config(), "0", "")["COPILOT_MODEL"] == "auto"
