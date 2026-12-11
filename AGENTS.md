@@ -132,12 +132,17 @@ for the relay's credential.
   minted from it reaches a pilot consumer, with any permission. That is an
   observation and negatives go stale silently -- re-read that call before
   building on the absence.
+- Each mint uses at most 500 repositories: the `RULESET_CONFIG` keys plus
+  any fixed dependencies listed in that workflow's `additional-repositories`
+  input to `.github/actions/fleet-token-repositories`. Add new cross-repo
+  dependencies there so the token can reach them.
 - Permissions this doctrine relies on, mapped against GitHub's
   permissions-required-for-github-apps reference rather than guessed from the
-  endpoint name: `administration: write` (PUT a ruleset -- `ruleset-sync.yml`
-  only), `metadata: read` (GET a ruleset in `ruleset-audit.yml`, and this
-  repo's tag list for pin freshness -- both are Metadata endpoints, not
-  Administration or Contents), `contents: read` (consumer workflow files, read
+  endpoint name: `administration: write` (PUT in `ruleset-sync.yml` and GET
+  with `bypass_actors` in `ruleset-audit.yml`, which GitHub returns only to
+  callers with write access to the ruleset), `metadata: read` (implicit when
+  minting an installation token, used for this repo's release tag list),
+  `contents: read` (consumer workflow files, read
   by both `ruleset-audit.yml` and the health check, and the consumer and
   runner review prompts the health check matches), `actions: read` (consumer
   runs, and the runner's review runs, and the failed ones' jobs -- the

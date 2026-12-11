@@ -1,0 +1,47 @@
+name: Scope fleet App token repositories
+description: Derive and mask the repository scope from the ruleset configuration
+inputs:
+  additional-repositories:
+    description: Comma-separated repository dependencies without spaces, outside the ruleset configuration
+    required: false
+    default: ''
+outputs:
+  repositories:
+    description: Masked comma-separated repository names for the token mint in the same job
+    value: ${{ steps.scope.outputs.repositories }}
+runs:
+  using: composite
+  steps:
+    - id: scope
+      shell: bash
+      env:
+        ADDITIONAL_REPOSITORIES: ${{ inputs.additional-repositories }}
+      run: |
+        if ! scope=$(jq -rse --arg extra "$ADDITIONAL_REPOSITORIES" '
+          def repo_name:
+            . != "." and . != ".." and test("\\A[A-Za-z0-9._-]{1,100}\\z");
+          if length != 1 or (.[0] | type != "object" or length == 0) then
+            error("expected a nonempty configuration object")
+          else
+            (.[0] | keys) as $tracked
+            | ($tracked + ($extra | split(","))) as $names
+            | ($names | map(ascii_downcase) | unique) as $repositories
+            | if ($names | all(repo_name)) and ($repositories | length <= 500) then
+                (($tracked + ($tracked | map(ascii_downcase)) | unique)[],
+                 ($repositories | join(",")))
+              else
+                error("invalid repository scope")
+              end
+          end
+        ' <<< "${RULESET_CONFIG:-}" 2>/dev/null); then
+          echo "::error::Cannot derive a valid fleet token scope from RULESET_CONFIG and additional-repositories"
+          exit 1
+        fi
+
+        # The mint logs each owner/name and Actions displays the joined input.
+        # Mask the tracked names and the payload before passing either downstream.
+        mapfile -t scope_lines <<< "$scope"
+        for value in "${scope_lines[@]}"; do
+          printf '::add-mask::%s\n' "$value"
+        done
+        printf 'repositories=%s\n' "${scope_lines[-1]}" >> "$GITHUB_OUTPUT"
