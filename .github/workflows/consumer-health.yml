@@ -280,7 +280,7 @@ jobs:
           set -u
           # This workflow runs in a PUBLIC repo, so its Actions logs are public.
           # It must NOT print consumer repo names, run ids, branches, or PR titles.
-          # The consumer list is derived from the private org secret RULESET_CONFIG
+          # The consumer list is derived from the repository secret RULESET_CONFIG
           # (keys are the tracked repo names); because it is a secret, Actions masks
           # its value wherever it would otherwise be echoed (including the step env
           # listing), and progress is reported by index only.

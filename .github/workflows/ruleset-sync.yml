@@ -1,7 +1,7 @@
 name: ruleset-sync
 
 # Consumer ruleset config (the tracked-consumer list, ruleset IDs, per-repo
-# ruleset bodies) lives ONLY in the private org secret RULESET_CONFIG, never in
+# ruleset bodies) lives ONLY in the repository secret RULESET_CONFIG, never in
 # this public repo's tree. Consumer repo names themselves DO appear in the
 # onboarding docs (MIGRATION.md, the READMEs, examples/) -- see AGENTS.md, "What
 # the public tree exposes"; what the secret withholds is which of those repos
