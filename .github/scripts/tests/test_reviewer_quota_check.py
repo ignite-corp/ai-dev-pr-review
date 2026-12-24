@@ -734,6 +734,8 @@ def test_unreadable_claude_state_is_not_reported_as_no_state(
     code, text = _restore_job(monkeypatch, tmp_path, report, CodexVars({}))
     assert code == 0
     assert "| Claude | - | not evaluated | control_plane |" in text
+    # CLAUDE_OAUTH_PRIMARY_UNTIL too (AT-4839 review, round 3).
+    assert "| Claude token 1 | - | not evaluated | control_plane |" in text
     assert "| Codex |" in text and "| Copilot |" in text
 
 
@@ -1021,6 +1023,7 @@ def test_workflow_is_called_not_scheduled():
     secrets = set(on["workflow_call"]["secrets"])
     assert secrets == {
         "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN_2",
         "CODEX_ACCESS_TOKEN",
         "GOOGLE_AI_API_KEY",
         "COPILOT_GITHUB_TOKEN",
@@ -1065,6 +1068,16 @@ def test_workflow_mint_is_narrowed_to_org_variables():
     assert permissions == {"permission-organization-actions-variables": "write"}
     assert mint["with"]["owner"] == "ignite-corp"
     assert mint["with"]["repositories"] == "ai-dev-pr-review"
+
+
+def test_token_2_is_optional_and_reaches_the_probe_job_only():
+    secret = _workflow()[True]["workflow_call"]["secrets"]["CLAUDE_CODE_OAUTH_TOKEN_2"]
+    assert secret == {"required": False}
+    env = _step("probe", "Probe reviewers")["env"]
+    assert env["CLAUDE_CODE_OAUTH_TOKEN_2"] == (
+        "${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}"
+    )
+    assert "CLAUDE_CODE_OAUTH_TOKEN_2" not in yaml.safe_dump(_job("restore"))
 
 
 def test_probe_job_reads_the_window_from_the_vars_context():
@@ -1149,3 +1162,199 @@ def test_the_quota_check_is_the_only_restore():
         assert "codex_review_auth.py restore" not in text, path.name
     assert not (WORKFLOWS / "claude-auth-restore.yml").exists()
     assert not (WORKFLOWS / "codex-auth-restore.yml").exists()
+
+
+# --- OAuth token 2 (AT-4839) -------------------------------------------------
+
+TOKEN_2 = "sk-ant-oat01-SENTINEL-CLAUDE-TWO"
+PRIMARY = sca._PRIMARY_UNTIL_VAR
+
+
+def _by_token(token_1: rqc.ProbeResult, token_2: rqc.ProbeResult) -> Any:
+    """A Claude probe that answers by which token it was handed."""
+    calls: list[str] = []
+
+    def probe(token: str, _model: str) -> rqc.ProbeResult:
+        calls.append("2" if token == TOKEN_2 else "1")
+        return token_2 if token == TOKEN_2 else token_1
+
+    probe.calls = calls  # type: ignore[attr-defined]
+    return probe
+
+
+def _token_2_run(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    probe: Any,
+    state: dict[str, str],
+    *,
+    token_2: bool = True,
+    probe_all: bool = False,
+) -> tuple[ClaudeVars, str]:
+    probe_env = {**state, **({"CLAUDE_CODE_OAUTH_TOKEN_2": TOKEN_2} if token_2 else {})}
+    if probe_all:
+        probe_env["PROBE_ALL"] = "true"
+    report = _probe_job(monkeypatch, _probes(claude=probe), probe_env)
+    claude = ClaudeVars({k: v for k, v in state.items() if k.startswith("CLAUDE_")})
+    claude.install(monkeypatch)
+    _, text = _restore_job(
+        monkeypatch, tmp_path, report, CodexVars({}), probe_all=probe_all
+    )
+    return claude, text
+
+
+def test_without_token_2_the_report_and_the_probes_are_as_before(monkeypatch, tmp_path):
+    probe = _by_token(LIMITED, OK)
+    _, text = _token_2_run(monkeypatch, tmp_path, probe, {**CLAUDE_OPEN}, token_2=False)
+    assert probe.calls == ["1"]
+    assert "token 2" not in text and "token 1" not in text
+    assert f"| Claude | api-key | {rqc.KEPT_PROBE_FAILED} | usage_limit |" in text
+
+
+@pytest.mark.parametrize("token_2", [OK, LIMITED])
+def test_token_2_neither_clears_nor_is_probed_for_the_window(
+    monkeypatch, tmp_path, token_2
+):
+    # The CLAUDE_FORCE_API window says token 1 is out; callers with token 2
+    # already start on it, so token 2's state says nothing about the window
+    # and is not spent on it (AT-4839 review, round 4).
+    state = {**CLAUDE_OPEN, PRIMARY: FUTURE}
+    probe = _by_token(LIMITED, token_2)
+    claude, text = _token_2_run(monkeypatch, tmp_path, probe, state)
+    assert probe.calls == ["1"]
+    assert claude.writes == []
+    assert f"| Claude | api-key | {rqc.KEPT_PROBE_FAILED} | usage_limit |" in text
+    assert "Claude token 2" not in text
+    assert f"| Claude token 1 | - | {rqc.NOT_DUE} |" in text
+
+
+def test_token_2_is_not_probed_when_token_1_passed(monkeypatch, tmp_path):
+    # Token 2's result is read only when token 1's probe failed, so a probe
+    # of it then would spend its quota for nothing (AT-4839 review).
+    probe = _by_token(OK, OK)
+    _, text = _token_2_run(monkeypatch, tmp_path, probe, {**CLAUDE_OPEN})
+    assert probe.calls == ["1"]
+    assert "Claude token 2" not in text
+
+
+def test_token_1_ok_restores_the_window_and_token_1(monkeypatch, tmp_path):
+    state = {**CLAUDE_OPEN, PRIMARY: FUTURE}
+    claude, text = _token_2_run(monkeypatch, tmp_path, _by_token(OK, LIMITED), state)
+    assert claude.values == {}
+    assert claude.writes[-1] == (PRIMARY, None)
+    assert f"| Claude | oauth | {rqc.RESTORED_PROBE} |" in text
+    assert f"| Claude token 1 | - | {rqc.RESTORED_PROBE} |" in text
+
+
+def test_a_token_1_record_written_after_the_probe_is_kept(monkeypatch, tmp_path):
+    # The probe job ran with no record; a review wrote one before the
+    # restore job read it. Token 1's probe says nothing about that record
+    # (AT-4839 review, round 5).
+    report = _probe_job(
+        monkeypatch,
+        _probes(claude=_by_token(OK, OK)),
+        {**CLAUDE_OPEN, "CLAUDE_CODE_OAUTH_TOKEN_2": TOKEN_2},
+    )
+    assert report.claude_primary == ""
+    claude = ClaudeVars({**CLAUDE_OPEN, PRIMARY: FUTURE})
+    claude.install(monkeypatch)
+    _, text = _restore_job(monkeypatch, tmp_path, report, CodexVars({}))
+    assert claude.values.get(PRIMARY) == FUTURE
+    assert (PRIMARY, None) not in claude.writes
+    assert f"| Claude | oauth | {rqc.RESTORED_PROBE} |" in text
+    assert f"| Claude token 1 | - | {rqc.NOT_DUE} |" in text
+
+
+def test_a_passed_record_written_after_the_probe_reads_as_due(monkeypatch, tmp_path):
+    # Deleted because its own epoch has passed, so the row does not name
+    # token 1's probe as the reason (AT-4839 review, round 6).
+    report = _probe_job(
+        monkeypatch,
+        _probes(claude=_by_token(OK, OK)),
+        {**CLAUDE_OPEN, "CLAUDE_CODE_OAUTH_TOKEN_2": TOKEN_2},
+    )
+    claude = ClaudeVars({**CLAUDE_OPEN, PRIMARY: PAST})
+    claude.install(monkeypatch)
+    _, text = _restore_job(monkeypatch, tmp_path, report, CodexVars({}))
+    assert (PRIMARY, None) in claude.writes
+    assert f"| Claude | oauth | {rqc.RESTORED_PROBE} |" in text
+    assert f"| Claude token 1 | - | {rqc.RESTORED_DUE} |" in text
+
+
+def test_probe_job_snapshots_the_token_1_record(monkeypatch):
+    state = {**CLAUDE_OPEN, PRIMARY: FUTURE}
+    report = _probe_job(monkeypatch, _probes(claude=_by_token(OK, OK)), state)
+    assert report.claude_primary == FUTURE
+    assert rqc.decode_report(rqc.encode_report(report)) == report
+    env = _step("probe", "Probe reviewers")["env"]
+    assert env[PRIMARY] == f"${{{{ vars.{PRIMARY} }}}}"
+
+
+def test_token_1_recorded_alone_is_not_probed(monkeypatch, tmp_path):
+    # Reviews are on token 2 then: nothing is billed, and a probe would
+    # spend quota.
+    probe = _by_token(OK, OK)
+    claude, text = _token_2_run(monkeypatch, tmp_path, probe, {PRIMARY: FUTURE})
+    assert probe.calls == []
+    assert claude.writes == []
+    assert f"| Claude token 1 | - | {rqc.NOT_DUE} |" in text
+
+
+@pytest.mark.parametrize("value", [PAST, "not-an-epoch", str(int(NOW) + 8 * 86400)])
+def test_a_passed_or_invalid_token_1_record_is_deleted(monkeypatch, tmp_path, value):
+    claude, text = _token_2_run(
+        monkeypatch, tmp_path, _by_token(OK, OK), {PRIMARY: value}
+    )
+    assert claude.writes == [(PRIMARY, None)]
+    assert f"| Claude token 1 | - | {rqc.RESTORED_DUE} |" in text
+
+
+def test_a_token_1_record_is_cleared_without_token_2_too(monkeypatch, tmp_path):
+    claude, _ = _token_2_run(
+        monkeypatch, tmp_path, _by_token(OK, OK), {PRIMARY: PAST}, token_2=False
+    )
+    assert claude.writes == [(PRIMARY, None)]
+
+
+def test_a_window_renewed_after_the_probe_is_kept_whichever_token_passed(
+    monkeypatch, tmp_path
+):
+    probe_env = {**CLAUDE_OPEN, "CLAUDE_CODE_OAUTH_TOKEN_2": TOKEN_2}
+    report = _probe_job(monkeypatch, _probes(claude=_by_token(OK, OK)), probe_env)
+    renewed = str(int(NOW) + 7200)
+    claude = ClaudeVars(
+        {sca._FORCE_API_VAR: "true", sca._UNTIL_VAR: renewed, PRIMARY: renewed}
+    )
+    claude.install(monkeypatch)
+    _, text = _restore_job(monkeypatch, tmp_path, report, CodexVars({}))
+    assert claude.writes == []
+    assert f"| Claude | api-key | {rqc.KEPT_NOT_PROBED} | window_changed |" in text
+
+
+def test_token_1_record_renewed_before_its_delete_is_kept(monkeypatch):
+    store = ClaudeVars({PRIMARY: PAST})
+    store.install(monkeypatch)
+    # First read PAST, the re-read before the delete FUTURE.
+    monkeypatch.setattr(sca, "_get_org_var", lambda _t, n: FUTURE)
+    assert sca.restore_primary("corp-token") == sca.RESTORE_STOPPED
+    assert store.writes == []
+
+
+def test_probe_all_probes_token_2_and_writes_nothing(monkeypatch, tmp_path):
+    probe = _by_token(OK, LIMITED)
+    claude, text = _token_2_run(
+        monkeypatch, tmp_path, probe, {PRIMARY: PAST}, probe_all=True
+    )
+    assert sorted(probe.calls) == ["1", "2"]
+    assert claude.writes == []
+    assert f"| Claude token 2 | - | {rqc.PROBE_FAILED} | usage_limit |" in text
+
+
+def test_token_2_results_round_trip_and_carry_no_secret(monkeypatch):
+    probe_env = {**CLAUDE_OPEN, "CLAUDE_CODE_OAUTH_TOKEN_2": TOKEN_2}
+    probe_env["PROBE_ALL"] = "true"
+    report = _probe_job(monkeypatch, _probes(claude=_by_token(LIMITED, OK)), probe_env)
+    assert report.claude_2 is not None
+    text = rqc.encode_report(report)
+    assert TOKEN_2 not in text
+    assert rqc.decode_report(text) == report

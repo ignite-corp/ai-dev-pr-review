@@ -609,3 +609,16 @@ def run_folded_gate(
         capture_output=True,
         timeout=30,
     )
+
+
+def evaluate(expression: str, values: dict[str, Any]) -> Any:
+    """The subset of the Actions expression language the steps use."""
+    expression = expression.strip().removeprefix("${{").removesuffix("}}")
+    expression = re.sub(
+        r"(?:steps|inputs)\.[A-Za-z0-9_.-]+",
+        lambda match: repr(values.get(match[0], "")),
+        expression,
+    )
+    expression = expression.replace("&&", " and ").replace("||", " or ")
+    expression = re.sub(r"!(?!=)", " not ", expression)
+    return eval(expression, {"__builtins__": {}}, {})

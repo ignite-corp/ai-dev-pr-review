@@ -1,0 +1,343 @@
+# Shared single source of truth for the Claude review step: auth precedence
+# (AT-1499), the pinned claude-code-action version, and model/allowed-tools
+# wiring. Consumed by base-ai-review-single.yml.
+name: Claude review
+description: Run the Claude PR reviewer via anthropics/claude-code-action with OAuth-preferred auth (single source of truth for auth precedence, action version, and model wiring)
+inputs:
+  github_token:
+    description: GitHub token for the action
+    required: true
+  anthropic_api_key:
+    description: Anthropic API key (fallback, used only when no OAuth token)
+    required: false
+    default: ''
+  claude_code_oauth_token:
+    description: Claude Code OAuth (subscription) token; preferred when set
+    required: false
+    default: ''
+  force_api:
+    description: >-
+      When 'true', force the billed Anthropic API path by passing
+      anthropic_api_key and blanking claude_code_oauth_token so the CLI cannot
+      prefer OAuth (AT-1499 precedence). Any non-'true'/unset value keeps the
+      OAuth-preferred behavior (feature-off invariant, AT-1606). The caller
+      collapses vars.CLAUDE_FORCE_API to 'true'/'false' before forwarding it.
+    required: false
+    default: 'false'
+  model:
+    description: Model passed via --model
+    required: false
+    default: 'claude-sonnet-4-6'
+  allowed_tools:
+    description: Auto-approved tools (available tools are always limited to Read, Glob and Grep)
+    required: false
+    default: 'Read,Glob,Grep'
+  allowed_bots:
+    description: >-
+      Bot actors allowed to trigger the review despite the pinned action's
+      non-human-actor guard (see the allowed_bots usage below for the format
+      and the enumerated default). Exposed as an input so a consumer can
+      override the list without waiting for a base release or changing the
+      SHA pin. A caller-supplied value REPLACES this default wholesale; it
+      is not merged with it, so overriding to add one bot means passing the
+      complete list, not just the addition.
+    required: false
+    default: 'dependabot[bot],pilot-cd-dispatcher[bot],ignite-ai-infra-automation[bot],github-actions[bot],ignite-actions-token-app[bot]'
+  api_timeout_ms:
+    description: >-
+      Timeout in milliseconds applied to the Claude CLI's API request cap
+      (API_TIMEOUT_MS) and stream idle watchdog (CLAUDE_STREAM_IDLE_TIMEOUT_MS).
+      The CLI's byte-level watchdog defaults to 180000 ms on direct Anthropic
+      API connections and aborts slow billed-API reviews; 600000 matches the
+      default of the caller step's cap (claude-timeout-minutes, default 10,
+      AT-2876). It is a per-request and stream-idle cap, not a total budget,
+      so it does not move when a caller raises the step cap.
+    required: false
+    default: '600000'
+  prompt:
+    description: Review prompt
+    required: true
+outputs:
+  # The retry's results when it ran -- empty when it wrote none, never the
+  # first attempt's, which carries the OAuth limit -- else the first
+  # attempt's (AT-3714).
+  structured_output:
+    description: Review JSON returned by Claude's structured output
+    value: ${{ steps.claude-review-api.outcome != 'skipped' && steps.claude-review-api.outputs.structured_output || (steps.claude-review-api.outcome == 'skipped' && steps.claude-review.outputs.structured_output) || '' }}
+  execution_file:
+    description: Path to the claude-code-action execution log
+    value: ${{ steps.claude-review-api.outcome != 'skipped' && steps.claude-review-api.outputs.execution_file || (steps.claude-review-api.outcome == 'skipped' && steps.claude-review.outputs.execution_file) || '' }}
+  inner_outcome:
+    description: >-
+      Outcome of the claude-code-action step itself -- the API retry's when
+      it ran (AT-3714). The step is continue-on-error, so the caller's own
+      step outcome stays success when the action fails; this is the only
+      place that failure is visible (AT-2276).
+    value: ${{ steps.claude-review-api.outcome != 'skipped' && steps.claude-review-api.outcome || steps.claude-review.outcome }}
+  oauth_execution_file:
+    description: >-
+      A copy of the OAuth attempt's execution log, kept only when that
+      attempt hit a usage limit: the API retry overwrites the action's own
+      log, and the caller's auth switch scans this copy so the limit still
+      reaches CLAUDE_FORCE_API for the next run (AT-3714).
+    value: ${{ steps.keep-oauth-log.outputs.path }}
+  failure_code:
+    description: >-
+      included_quota_unavailable when the quota chain ended in exclusion --
+      the subscription hit a usage limit with no API key to retry on, or the
+      API attempt hit a limit listed in switch_claude_auth.py's
+      API_LIMIT_ERROR_PREFIXES -- else empty (AT-3714). Derived only from
+      the action's execution logs by trusted code, never from the verdict.
+    value: ${{ steps.failure-code.outputs.failure_code }}
+runs:
+  using: composite
+  steps:
+    - id: review-schema
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        SCHEMA=$(python3 "$ACTION_PATH/../../scripts/extract_claude_review.py" --schema)
+        echo "schema=$SCHEMA" >> "$GITHUB_OUTPUT"
+    # Records, before the action runs, whether its non-human-actor guard
+    # will refuse this actor, and when the action step began. When the
+    # action then leaves no execution log, the caller's error net reads
+    # both to say why (AT-2276): a rejection and a step timeout otherwise
+    # look identical there -- inner step failed, caller's step success, no
+    # log (measured on run 38819148513). It decides nothing and never fails
+    # the review; an API error records "unresolved".
+    #
+    # Mirrors checkHumanActor in the pinned action's
+    # src/github/validation/actor.ts: the actor is github.context.actor
+    # (GITHUB_ACTOR); its account type comes from the Users API; a "User"
+    # passes without consulting allowed_bots; any other type, or a 404 (an
+    # App with no backing user), passes only if isAllowedBot admits it --
+    # list "*" admits all, an empty list none, and each entry (trimmed) and
+    # the actor are lowercased and stripped of one trailing "[bot]" before
+    # an exact comparison.
+    - id: actor-check
+      continue-on-error: true
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github_token }}
+        ACTOR: ${{ github.actor }}
+        ALLOWED_BOTS: ${{ inputs.allowed_bots }}
+        API_URL: ${{ github.api_url }}
+      run: |
+        set -uo pipefail
+        MARKER="${RUNNER_TEMP}/claude-review-actor-check"
+        trim() {
+          local v="$1"
+          v="${v#"${v%%[![:space:]]*}"}"
+          printf '%s' "${v%"${v##*[![:space:]]}"}"
+        }
+        norm() {
+          local v="${1,,}"
+          printf '%s' "${v%"[bot]"}"
+        }
+        allowed() {
+          local list entry who
+          list=$(trim "$ALLOWED_BOTS")
+          [ "$list" = "*" ] && return 0
+          [ -z "$list" ] && return 1
+          who=$(norm "$ACTOR")
+          # -d '' reads the whole value: a newline is not a separator to
+          # isAllowedBot, only whitespace its per-entry trim removes.
+          IFS=',' read -rd '' -a entries <<<"$list" || true
+          for entry in "${entries[@]}"; do
+            entry=$(norm "$(trim "$entry")")
+            [ -n "$entry" ] && [ "$entry" = "$who" ] && return 0
+          done
+          return 1
+        }
+        # Every command ahead of the marker write is guarded: under the
+        # runner's -e an unguarded failure here would lose started=, and a
+        # real timeout would then be reported as action_error. The token
+        # goes to curl as a --config file on stdin, not on its argv.
+        CODE=""
+        BODY=$(mktemp) || BODY=""
+        ENCODED=$(jq -rn --arg a "$ACTOR" '$a | @uri') || ENCODED=""
+        if [ -n "$BODY" ] && [ -n "$ENCODED" ]; then
+          CODE=$(curl -sS --max-time 10 -o "$BODY" -w '%{http_code}' \
+            -H "Accept: application/vnd.github+json" --config - \
+            "${API_URL:-https://api.github.com}/users/${ENCODED}" \
+            <<<"header = \"Authorization: Bearer ${GH_TOKEN}\"") || CODE=""
+        fi
+        case "$CODE" in
+          200) TYPE=$(jq -r '.type // empty' "$BODY" 2>/dev/null) || TYPE="" ;;
+          404) TYPE="unresolvable" ;;
+          *) TYPE="" ;;
+        esac
+        [ -z "$BODY" ] || rm -f "$BODY"
+        if [ -z "$TYPE" ]; then
+          RESULT="unresolved"
+        elif [ "$TYPE" = "User" ] || allowed; then
+          RESULT="admitted"
+        else
+          RESULT="rejected"
+          echo "::warning::actor ${ACTOR} (type: ${TYPE}) is not in allowed_bots; claude-code-action will refuse to run"
+        fi
+        # Taken last, so the API call's latency is not counted against the
+        # step cap; the action step starts right after this one.
+        STARTED=$(date +%s) || STARTED=""
+        printf 'result=%s\nstarted=%s\n' "$RESULT" "$STARTED" > "$MARKER"
+    - id: claude-review
+      # Literal true (not an interpolated input) so the composite action
+      # completes even when claude exits abnormally, keeping the
+      # execution_file output available for callers' fallback extraction.
+      continue-on-error: true
+      uses: anthropics/claude-code-action@d535f5172dec02b204866b393d6b20b9b2aaf98d  # v1.0.266
+      # Step-level env propagates into the inner composite's steps and reaches
+      # the Claude CLI subprocess via the action's process.env passthrough
+      # (base-action/src/parse-sdk-options.ts spreads process.env; the action
+      # documents this pattern for MCP_TIMEOUT). API_TIMEOUT_MS is the
+      # documented per-request cap; CLAUDE_STREAM_IDLE_TIMEOUT_MS raises the
+      # CLI's stream idle watchdogs, whose byte-level default of 180 s on
+      # direct API connections aborted billed-API reviews (AT-1601).
+      env:
+        API_TIMEOUT_MS: ${{ inputs.api_timeout_ms }}
+        CLAUDE_STREAM_IDLE_TIMEOUT_MS: ${{ inputs.api_timeout_ms }}
+      with:
+        github_token: ${{ inputs.github_token }}
+        # Prefer OAuth (subscription); pass the billed API key only when no
+        # OAuth token is set. ANTHROPIC_API_KEY otherwise takes CLI precedence
+        # and bills the API (docs: code.claude.com/docs/en/authentication).
+        # force_api == 'true' additionally forces the billed API path: it passes
+        # the API key AND blanks the OAuth token so the CLI cannot prefer OAuth
+        # (AT-1499), handing the review off to the billed API (AT-1606). Any
+        # non-'true'/unset force_api leaves both lines at today's behavior
+        # (feature-off invariant): OAuth when present, API only as the fallback.
+        anthropic_api_key: ${{ (inputs.claude_code_oauth_token == '' || inputs.force_api == 'true') && inputs.anthropic_api_key || '' }}
+        claude_code_oauth_token: ${{ inputs.force_api != 'true' && inputs.claude_code_oauth_token || '' }}
+        # The action refuses to run for a non-human actor unless the actor is
+        # listed here (default ""), so a bot-triggered PR silently lost its
+        # Claude reviewer: "Workflow initiated by non-human actor: dependabot
+        # (type: Bot)" (AT-1837). Four bots author PRs in this fleet and all
+        # four hit the guard: dependabot, pilot-cd-dispatcher (onboard /
+        # pages-callback scaffolds in ai-dev-infra-common; the same App,
+        # 4179802, is ignite-ai-infra-automation since its 2026-11-25
+        # rename, and both slugs are listed), github-actions
+        # (age/KMS commits in ai-tf-t2a) and ignite-actions-token-app (PRs
+        # opened with a minted App installation token; AT-2272 -- the actor
+        # this token authenticates as resolves to account type Bot the same
+        # way a bot user does, and is rejected identically). Enumerated
+        # rather than '*', which would admit any bot, including Apps that
+        # could reach this action with a prompt they control (upstream
+        # docs/security.md).
+        # Format per the pinned action's src/github/validation/actor.ts
+        # (isAllowedBot): comma-separated, each entry trimmed, lowercased and
+        # stripped of a trailing "[bot]" -- so the suffix is optional and
+        # matching is case-insensitive, but comma is the only separator. The
+        # actor is normalized the same way before comparison, so an entry's
+        # own "[bot]" suffix is cosmetic; kept here only for consistency with
+        # the existing entries.
+        allowed_bots: ${{ inputs.allowed_bots }}
+        # --allowedTools only auto-approves: --tools removes write/exec tools.
+        # Ignore repository settings, hooks, skills and MCP configuration.
+        settings: '{"disableAllHooks":true}'
+        claude_args: >-
+          --model ${{ inputs.model }} --tools Read,Glob,Grep
+          --allowedTools "${{ inputs.allowed_tools }}"
+          --setting-sources user --strict-mcp-config --mcp-config '{"mcpServers":{}}'
+          --disable-slash-commands --json-schema ${{ steps.review-schema.outputs.schema }}
+        prompt: ${{ inputs.prompt }}
+    # AT-3714: the quota chain, subscription -> API key -> exclude. Before
+    # this the switch below reached only the NEXT run: on
+    # ai-dev-infra-common#1237 (run 45408958654) the OAuth attempt hit its
+    # limit, CLAUDE_FORCE_API was set a second later, and the round still
+    # ended 2/3. Classified by switch_claude_auth.py on the action's own
+    # execution log -- structured signal plus SDK prefix, never model text.
+    - id: oauth-limit
+      if: steps.claude-review.outcome == 'failure' && inputs.force_api != 'true' && inputs.claude_code_oauth_token != ''
+      continue-on-error: true
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        EXEC_FILE: ${{ steps.claude-review.outputs.execution_file }}
+      run: python3 "$ACTION_PATH/../../scripts/switch_claude_auth.py" classify oauth
+    # The retry writes the action's log to the same path, so the OAuth log
+    # the caller's auth switch reads is copied out first. When a retry will
+    # run, the original is removed too: a retry that writes no log must not
+    # leave the OAuth log, with its limit signal, where its own would be.
+    # Without a retry it stays, for the caller's error net.
+    - id: keep-oauth-log
+      if: steps.oauth-limit.outputs.limited == 'true'
+      continue-on-error: true
+      shell: bash
+      env:
+        EXEC_FILE: ${{ steps.claude-review.outputs.execution_file }}
+        API_KEY_PRESENT: ${{ inputs.anthropic_api_key != '' }}
+      run: |
+        set -euo pipefail
+        KEPT="${RUNNER_TEMP}/claude-oauth-execution.json"
+        rm -f -- "$KEPT"
+        if [ -n "$EXEC_FILE" ] && [ -f "$EXEC_FILE" ] && [ ! -L "$EXEC_FILE" ]; then
+          # A failed copy keeps nothing and must not stop the removal below.
+          if cp -- "$EXEC_FILE" "$KEPT"; then
+            echo "path=$KEPT" >> "$GITHUB_OUTPUT"
+          fi
+        fi
+        # Whether or not it could be kept: rm on a link removes the link.
+        if [ "$API_KEY_PRESENT" = true ] && [ -n "$EXEC_FILE" ]; then
+          rm -f -- "$EXEC_FILE"
+        fi
+    # The API retry (AT-3714): the action and arguments of claude-review
+    # above, whose comments explain them -- test_claude_quota_chain.py
+    # holds the two equal -- on the API key alone. The OAuth token is
+    # blanked so the CLI cannot prefer the exhausted subscription. It runs
+    # inside the caller's one Claude step cap; the measured OAuth limit
+    # failure took 455 ms (#1237), so the retry keeps nearly all of it.
+    - id: claude-review-api
+      if: steps.oauth-limit.outputs.limited == 'true' && inputs.anthropic_api_key != ''
+      continue-on-error: true
+      uses: anthropics/claude-code-action@d535f5172dec02b204866b393d6b20b9b2aaf98d  # v1.0.266
+      env:
+        API_TIMEOUT_MS: ${{ inputs.api_timeout_ms }}
+        CLAUDE_STREAM_IDLE_TIMEOUT_MS: ${{ inputs.api_timeout_ms }}
+      with:
+        github_token: ${{ inputs.github_token }}
+        anthropic_api_key: ${{ inputs.anthropic_api_key }}
+        claude_code_oauth_token: ''
+        allowed_bots: ${{ inputs.allowed_bots }}
+        settings: '{"disableAllHooks":true}'
+        claude_args: >-
+          --model ${{ inputs.model }} --tools Read,Glob,Grep
+          --allowedTools "${{ inputs.allowed_tools }}"
+          --setting-sources user --strict-mcp-config --mcp-config '{"mcpServers":{}}'
+          --disable-slash-commands --json-schema ${{ steps.review-schema.outputs.schema }}
+        prompt: ${{ inputs.prompt }}
+    # The attempt that used the key: the retry, or a first attempt that was
+    # the API path already (force_api, or no OAuth token). Limited only on a
+    # prefix in API_LIMIT_ERROR_PREFIXES, which is empty: an unmeasured API
+    # exhaustion stays a failure (owner's decision of 2026-11-25 KST,
+    # recorded on AT-3714).
+    - id: api-limit
+      if: steps.claude-review-api.outcome == 'failure' || (steps.claude-review-api.outcome == 'skipped' && steps.claude-review.outcome == 'failure' && (inputs.force_api == 'true' || inputs.claude_code_oauth_token == ''))
+      continue-on-error: true
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        # The retry's own log when it ran, even an empty one: falling back
+        # to the OAuth log there would classify a key that failed for any
+        # reason on the OAuth limit's signal.
+        EXEC_FILE: ${{ steps.claude-review-api.outcome != 'skipped' && steps.claude-review-api.outputs.execution_file || (steps.claude-review-api.outcome == 'skipped' && steps.claude-review.outputs.execution_file) || '' }}
+      run: python3 "$ACTION_PATH/../../scripts/switch_claude_auth.py" classify api
+    # The chain ends in exclusion when the subscription ran out with no key
+    # to retry on, or the key ran out too. Anything else stays a failure.
+    - id: failure-code
+      if: always()
+      shell: bash
+      env:
+        OAUTH_LIMITED: ${{ steps.oauth-limit.outputs.limited }}
+        API_LIMITED: ${{ steps.api-limit.outputs.limited }}
+        API_KEY_PRESENT: ${{ inputs.anthropic_api_key != '' }}
+      run: |
+        set -euo pipefail
+        code=""
+        if [ "${OAUTH_LIMITED:-}" = true ] && [ "${API_KEY_PRESENT:-}" != true ]; then
+          code=included_quota_unavailable
+        elif [ "${API_LIMITED:-}" = true ]; then
+          code=included_quota_unavailable
+        fi
+        echo "failure_code=$code" >> "$GITHUB_OUTPUT"

@@ -168,6 +168,21 @@ CALLER_SIDE: dict[tuple[str, str, str], str] = {
         "not a GitHub token: the Anthropic subscription credential, which names no "
         "repository"
     ),
+    (SINGLE.name, "Run Claude review", "with:claude_code_oauth_token_2"): (
+        "not a GitHub token: the second Anthropic subscription credential (AT-4839)"
+    ),
+    (SINGLE.name, "Run Claude review", "with:start_on_token_2"): (
+        "not a credential: which Anthropic token the review starts on (AT-4839)"
+    ),
+    (SINGLE.name, "Resolve Claude auth path", "env:TOKEN_2_PRESENT"): (
+        "not a credential: whether the second Anthropic token was passed (AT-4839)"
+    ),
+    (SINGLE.name, "Switch Claude auth on usage limit", "env:TOKEN_2"): (
+        "not a credential: whether the second Anthropic token was in play (AT-4839)"
+    ),
+    (SINGLE.name, "Switch Claude auth on usage limit", "env:STARTED_ON_TOKEN_2"): (
+        "not a credential: whether the review started on token 2 (AT-4839)"
+    ),
     **{
         (path.name, HELPER_CHECKOUT, "with:token"): (
             "reads this control repository, not the target (AT-3116)"
@@ -204,6 +219,9 @@ CALLER_SIDE_VALUE: dict[tuple[str, str, str], str] = {
     ): "${{ github.token }}",
     (SINGLE.name, "Run Claude review", "with:claude_code_oauth_token"): (
         "${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}"
+    ),
+    (SINGLE.name, "Run Claude review", "with:claude_code_oauth_token_2"): (
+        "${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}"
     ),
     (SINGLE.name, "Switch Claude auth on usage limit", "env:GH_TOKEN"): (
         "${{ steps.auth_token_corp.outputs.token }}"
