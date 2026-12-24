@@ -14,6 +14,20 @@ What counts
     review anything (the runner cancels a superseded attempt for the same PR
     by design), so it is excluded rather than counted as either outcome.
 
+    A superseded run is excluded the same way (AT-4857). It is a failed run
+    whose only failed job is the aggregate, at its verdict step, carrying
+    the notice aggregate_reviews.py ``_exit_head_superseded`` writes: the
+    head moved before the verdict was due, or a cancel stopped every
+    reviewer before any review. That function posts nothing and exits 1 by
+    design, so the required check cannot read green for a head nobody
+    reviewed; the run speaking for the PR is another one. Counted as
+    infrastructure, a burst of pushes to one PR reached both thresholds in
+    a week of runner runs with no outage behind it. The exclusion comes
+    before the cap, so older runs fill the sample; ``select`` reaches past
+    the newest ``SAMPLE_SIZE`` only as far as the superseded runs it has
+    already read make it. A superseded notice beside any other failed job
+    does not exclude the run: the notice explains the aggregate, not the job.
+
 Verdict versus outage
     ``BLOCK_MERGE_ON_VERDICT`` makes a run fail when the review completed and
     its verdict did not pass. That is the review working, not an outage. A
@@ -68,7 +82,7 @@ Consumer check 1 (AT-3393)
 
 Usage:
     review_run_health.py since [--now ISO]
-    review_run_health.py select --runs RUNS [--now ISO | --as-listed]
+    review_run_health.py select --runs RUNS [--jobs JOBS] [--now ISO | --as-listed]
     review_run_health.py annotate --jobs JOBS
     review_run_health.py judge --runs RUNS --jobs JOBS [--now ISO]
     review_run_health.py count --runs RUNS --jobs JOBS
@@ -83,13 +97,22 @@ fetched), plus one ``{"job_id", "annotations": [message, ...]}`` per job
 
 ``since`` prints the start of the lookback window, for the caller's
 ``created>=`` filter, so the window has one home. ``select`` prints the ids
-of the failed runs inside the sample (with ``--as-listed``, inside the
-whole listing), one per line, so the caller fetches jobs for those runs
-only. ``annotate`` prints the ids of the failed jobs whose annotations
-decide verdict versus outage. ``judge`` prints a one-line verdict; exit 0 = healthy, 1 = flag, 2 = input unusable (the check
+of the failed runs whose jobs ``judge`` still needs and JOBS (when given)
+does not hold, one per line, newest first: inside the sample, or with
+``--as-listed`` inside the whole listing. The caller fetches those, then
+asks again with what it fetched, until ``select`` prints nothing. A
+superseded run leaves the sample and an older run takes its place, so each
+round reaches only as far as the superseded runs already read push the
+sample; in an outage, where nothing is superseded, the first round is the
+whole fetch, as it was before superseded runs were excluded (AT-4857): the
+fewer calls an outage costs, the fewer chances a failed call has to turn
+its flag into "not evaluated". ``annotate`` prints the ids of the failed
+verdict-step jobs whose annotations decide verdict versus outage and JOBS
+does not hold yet. ``judge`` prints a one-line verdict; exit 0 = healthy, 1 = flag, 2 = input unusable (the check
 was not performed -- never read as healthy). ``count`` judges every completed
-run in the listing and prints ``<infrastructure> <verdict-only>`` failure
-counts; exit 0, or 2 as ``judge`` does.
+run in the listing but the superseded ones and prints
+``<infrastructure> <verdict-only>`` failure counts; exit 0, or 2 as
+``judge`` does.
 """
 
 from __future__ import annotations
@@ -124,6 +147,12 @@ INFRA_STREAK_THRESHOLD = 5
 # once in the replay and 0.6 never did. A smaller sample is not judged on the
 # ratio: at 2026-11-09T00:00Z only 6 runs were in the window and 4 of them
 # (67%) had failed at that same start step, hours before the outage began.
+# That replay counted superseded runs as infrastructure, which this module
+# no longer does (AT-4857). Replayed again at every run over the runner's
+# 1422 judged runs of 2026-12-17..2026-12-24, counting them reached both
+# thresholds on superseded runs alone -- the newest 5 all superseded, and 12
+# of 20 -- while the other infrastructure failures peaked at a streak of 2
+# and 25% of a sample. Both thresholds are kept.
 INFRA_RATIO_THRESHOLD = 0.6
 MIN_RUNS_FOR_RATIO = 10
 
@@ -145,6 +174,10 @@ VERDICT_POSTED = "see the verdict comment"
 # target check (check_lifecycle.py finish).
 FINISH_JOB = "Complete this attempt's target check"
 FINISH_STEP = "Complete only the check created by start"
+# aggregate_reviews.py _exit_head_superseded ends its ::notice with this, for
+# both of its callers, and nothing else there does; the test of the same
+# name pins it to that function.
+HEAD_SUPERSEDED_SUFFIX = " -- no verdict posted"
 
 NO_FAILED_JOB = "no failed job (run did not start)"
 
@@ -168,6 +201,9 @@ class FailedJob:
     steps: tuple[str, ...]
     # True only when the job's annotations show a blocked verdict was posted.
     verdict_posted: bool = False
+    # True only when the job's annotations show the aggregate ended the run
+    # as superseded.
+    superseded: bool = False
 
 
 @dataclass(frozen=True)
@@ -175,6 +211,7 @@ class Assessment:
     evaluated: int
     infra_failures: int
     verdict_failures: int
+    superseded: int
     infra_streak: int
     top_failure: str | None
     top_failure_count: int
@@ -192,15 +229,16 @@ class Assessment:
         )
 
     def describe(self) -> str:
+        excluded = f"{self.superseded} superseded run(s) excluded"
         if self.evaluated == 0:
-            return (
-                f"no completed review runs in the last {LOOKBACK_HOURS}h"
-                " -- nothing to judge"
-            )
+            text = f"no completed review runs in the last {LOOKBACK_HOURS}h"
+            if self.superseded:
+                text += f" but {excluded}"
+            return f"{text} -- nothing to judge"
         text = (
             f"{self.infra_failures}/{self.evaluated} recent review runs failed as "
             f"infrastructure ({self.ratio:.0%}), newest streak {self.infra_streak}, "
-            f"{self.verdict_failures} verdict-only failure(s) not counted"
+            f"{self.verdict_failures} verdict-only failure(s) not counted, {excluded}"
         )
         if self.top_failure is not None:
             text += (
@@ -273,11 +311,13 @@ def listed_runs(records: Iterable[Record]) -> list[Run]:
     return runs
 
 
-def sample_runs(records: Iterable[Record], now: datetime) -> list[Run]:
-    """Return the judged runs, newest first."""
+def window_runs(records: Iterable[Record], now: datetime) -> list[Run]:
+    """Return the judged runs in the lookback window, newest first.
+
+    Not capped: ``assess`` caps after leaving out superseded runs.
+    """
     cutoff = now - timedelta(hours=LOOKBACK_HOURS)
-    runs = [run for run in listed_runs(records) if cutoff <= run.created_at <= now]
-    return runs[:SAMPLE_SIZE]
+    return [run for run in listed_runs(records) if cutoff <= run.created_at <= now]
 
 
 def _str_field(record: Record, key: str) -> str:
@@ -324,15 +364,20 @@ def _annotations(records: Iterable[Record]) -> dict[int, list[str]]:
 
 
 def verdict_job_ids(records: Iterable[Record]) -> list[int]:
-    """The failed jobs whose annotations decide verdict versus outage."""
+    """The failed jobs whose annotations decide verdict versus outage and
+    have not been read yet."""
+    items = list(records)
+    read = {_int_field(r, "job_id") for r in items if "job_id" in r}
     ids: list[int] = []
-    for record in records:
+    for record in items:
         if "job_id" in record or "name" not in record:
             continue
         if record.get("conclusion") not in JOB_FAILED_CONCLUSIONS:
             continue
         if _is_verdict_step_failure(_str_field(record, "name"), _failed_steps(record)):
-            ids.append(_int_field(record, "id"))
+            job_id = _int_field(record, "id")
+            if job_id not in read:
+                ids.append(job_id)
     return ids
 
 
@@ -353,7 +398,7 @@ def failed_jobs_by_run(records: Iterable[Record]) -> dict[int, list[FailedJob]]:
             continue
         name = _str_field(record, "name")
         steps = _failed_steps(record)
-        posted = False
+        posted = superseded = False
         if _is_verdict_step_failure(name, steps):
             job_id = _int_field(record, "id")
             if job_id not in annotations:
@@ -362,7 +407,10 @@ def failed_jobs_by_run(records: Iterable[Record]) -> dict[int, list[FailedJob]]:
                 VERDICT_ANNOTATION in m and VERDICT_POSTED in m
                 for m in annotations[job_id]
             )
-        grouped[run_id].append(FailedJob(name, steps, posted))
+            superseded = any(
+                m.endswith(HEAD_SUPERSEDED_SUFFIX) for m in annotations[job_id]
+            )
+        grouped[run_id].append(FailedJob(name, steps, posted, superseded))
     return grouped
 
 
@@ -381,41 +429,86 @@ def is_verdict_only(jobs: Sequence[FailedJob]) -> bool:
     return all(_is_verdict_job(job) or _is_finish_report(job) for job in jobs)
 
 
+def is_superseded(jobs: Sequence[FailedJob]) -> bool:
+    """True when the aggregate ended the run as superseded and nothing else
+    failed. Measured on the runner, 2026-12-17..24: in all 66 such runs the
+    aggregate was the only failed job; the finish job passed."""
+    return len(jobs) == 1 and jobs[0].superseded
+
+
 def failure_label(jobs: Sequence[FailedJob]) -> str:
     """Name the first failed job and step, the place an operator looks first.
 
-    A verdict job or finish report failing beside an infrastructure failure
-    is its consequence, not its cause, so it is named only when nothing else
-    failed.
+    A verdict job, a superseded aggregate or a finish report failing beside
+    an infrastructure failure is its consequence, not its cause, so it is
+    named only when nothing else failed.
     """
     if not jobs:
         return NO_FAILED_JOB
-    causes = [j for j in jobs if not (_is_verdict_job(j) or _is_finish_report(j))]
+    causes = [
+        j
+        for j in jobs
+        if not (_is_verdict_job(j) or j.superseded or _is_finish_report(j))
+    ]
     job = (causes or list(jobs))[0]
     if job.steps:
         return f"{job.name} / {job.steps[0]}"
     return job.name
 
 
-def assess(
-    runs: Sequence[Run], failed_jobs: Mapping[int, Sequence[FailedJob]]
-) -> Assessment:
-    """Classify each sampled run and measure the infrastructure failures.
+def runs_to_fetch(
+    runs: Sequence[Run],
+    failed_jobs: Mapping[int, Sequence[FailedJob]],
+    limit: int | None,
+) -> list[int]:
+    """The failed runs ``assess`` will need jobs for and has none, newest first.
 
-    Every failed run must have an entry in ``failed_jobs`` (possibly empty,
-    for a run that never started a job); a missing entry means its jobs were
-    never fetched, and guessing either way would be a verdict on nothing.
+    Walks the runs as ``assess`` does. A failed run not fetched yet is
+    counted as judged, since it is unless it turns out superseded, and only
+    a superseded run read already lets the walk reach a run further back.
+    """
+    wanted: list[int] = []
+    judged = 0
+    for run in runs:
+        if limit is not None and judged >= limit:
+            break
+        if run.failed:
+            if run.run_id not in failed_jobs:
+                wanted.append(run.run_id)
+            elif is_superseded(failed_jobs[run.run_id]):
+                continue
+        judged += 1
+    return wanted
+
+
+def assess(
+    runs: Sequence[Run],
+    failed_jobs: Mapping[int, Sequence[FailedJob]],
+    limit: int | None = None,
+) -> Assessment:
+    """Classify each run and measure the infrastructure failures.
+
+    Superseded runs are left out, and ``limit``, when given, caps the runs
+    judged after that, newest first. Every failed run up to the cap must
+    have an entry in ``failed_jobs`` (possibly empty, for a run that never
+    started a job); a missing entry means its jobs were never fetched, and
+    guessing either way would be a verdict on nothing.
     """
     infra: list[bool] = []
     labels: Counter[str] = Counter()
-    verdict_failures = 0
+    verdict_failures = superseded = 0
     for run in runs:
+        if limit is not None and len(infra) >= limit:
+            break
         if not run.failed:
             infra.append(False)
             continue
         if run.run_id not in failed_jobs:
             raise InputError("a failed run has no job data")
         jobs = failed_jobs[run.run_id]
+        if is_superseded(jobs):
+            superseded += 1
+            continue
         if is_verdict_only(jobs):
             verdict_failures += 1
             infra.append(False)
@@ -425,9 +518,10 @@ def assess(
     streak = next((i for i, failed in enumerate(infra) if not failed), len(infra))
     top = labels.most_common(1)
     return Assessment(
-        evaluated=len(runs),
+        evaluated=len(infra),
         infra_failures=sum(infra),
         verdict_failures=verdict_failures,
+        superseded=superseded,
         infra_streak=streak,
         top_failure=top[0][0] if top else None,
         top_failure_count=top[0][1] if top else 0,
@@ -485,16 +579,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         runs = (
             listed_runs(records)
             if as_listed or mode == "count"
-            else sample_runs(records, now)
+            else window_runs(records, now)
         )
         if mode == "select":
-            for run in runs:
-                if run.failed:
-                    print(run.run_id)
+            fetched = (
+                failed_jobs_by_run(load_records(_read(jobs_path)))
+                if jobs_path is not None
+                else {}
+            )
+            limit = None if as_listed else SAMPLE_SIZE
+            for run_id in runs_to_fetch(runs, fetched, limit):
+                print(run_id)
             return 0
         if jobs_path is None:
             raise InputError(f"{mode} needs --jobs")
-        result = assess(runs, failed_jobs_by_run(load_records(_read(jobs_path))))
+        limit = None if mode == "count" else SAMPLE_SIZE
+        result = assess(runs, failed_jobs_by_run(load_records(_read(jobs_path))), limit)
     except (InputError, OSError) as exc:
         print(f"review run health not judged: {exc}")
         return 2

@@ -39,7 +39,8 @@ This repo is PUBLIC. Ruleset IDs, ruleset bodies, and the tracked-consumer list 
   failures in the consumer's last 3 runs. A failed run is classified by
   `.github/scripts/review_run_health.py`, the same rule as the runner check
   below (AT-3393): a blocked verdict is not counted, since
-  `BLOCK_MERGE_ON_VERDICT` fails a review that worked. A consumer's thin
+  `BLOCK_MERGE_ON_VERDICT` fails a review that worked, and a superseded run
+  is left out (AT-4857, below). A consumer's thin
   trigger calls the orchestrator through `uses:`, so its aggregate job has
   the same caller-prefixed name and no finish job (measured on every tracked
   consumer's failed runs, 2026-11-10). A run listing, jobs or annotations
@@ -78,7 +79,15 @@ This repo is PUBLIC. Ruleset IDs, ruleset bodies, and the tracked-consumer list 
   targets outside ignite-corp remain outside the fleet App's reach.
 - runner review run health (AT-3383): the runner's recent completed
   `review.yml` runs, cancelled/skipped/stale excluded, judged by
-  `.github/scripts/review_run_health.py`. A failed run whose only failures
+  `.github/scripts/review_run_health.py`. A superseded run is excluded too
+  (AT-4857): its only failed job is the aggregate at its verdict step, with
+  the notice `aggregate_reviews.py` `_exit_head_superseded` writes when the
+  head moved or a cancel stopped every reviewer -- no verdict posted, exit 1,
+  by design. It did not review the current head, so it is no outage and no
+  pass; older runs fill the sample in its place, fetched round by round only
+  as far as the superseded runs already read push it, so an outage costs no
+  more fetches than before. The notice beside any other failed job does not
+  exclude the run. A failed run whose only failures
   are the aggregate's verdict step and the finish job's completion step, and
   whose verdict step carries the annotation `aggregate_reviews.py` writes for
   a blocked verdict it posted, is a blocked verdict, not an outage, and is not
