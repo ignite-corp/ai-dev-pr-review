@@ -9,6 +9,7 @@ completion step) and the odd start that found its PR no longer open.
 
 from __future__ import annotations
 
+import ast
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -84,7 +85,7 @@ def _verdict_jobs(run_id: int, *annotations: str) -> list[dict[str, object]]:
 def _judge(
     runs: list[dict[str, object]], jobs: list[dict[str, object]]
 ) -> h.Assessment:
-    return h.assess(h.sample_runs(runs, NOW), h.failed_jobs_by_run(jobs))
+    return h.assess(h.window_runs(runs, NOW), h.failed_jobs_by_run(jobs), h.SAMPLE_SIZE)
 
 
 def _nov_9_streak() -> tuple[list[dict[str, object]], list[dict[str, object]]]:
@@ -228,7 +229,7 @@ def test_a_verdict_step_without_annotation_data_is_not_judged() -> None:
 
 
 def test_annotate_names_only_failed_verdict_step_jobs() -> None:
-    jobs = _verdict_jobs(1) + _outage_jobs(2) + [{"run_id": 3}]
+    jobs = _verdict_jobs(1)[:2] + _outage_jobs(2) + [{"run_id": 3}]
     jobs.append(_job(4, AGGREGATE_JOB, "Mint reviewer App token"))
     assert h.verdict_job_ids(jobs) == [_job_id(1, AGGREGATE_JOB)]
 
@@ -259,7 +260,7 @@ def test_a_run_that_started_no_job_is_infrastructure() -> None:
     runs = [_run(n, n, "startup_failure") for n in range(h.INFRA_STREAK_THRESHOLD)]
     # The jobs listing for each run is fetched and empty.
     failed = {n: [] for n in range(h.INFRA_STREAK_THRESHOLD)}
-    result = h.assess(h.sample_runs(runs, NOW), failed)
+    result = h.assess(h.window_runs(runs, NOW), failed)
     assert result.flagged
     assert result.top_failure == h.NO_FAILED_JOB
 
@@ -274,14 +275,13 @@ def test_cancelled_skipped_and_old_runs_are_not_sampled() -> None:
         # After the judging time: a replay at --now must not see the future.
         _run(6, -5, "failure"),
     ]
-    assert [r.run_id for r in h.sample_runs(runs, NOW)] == [3]
+    assert [r.run_id for r in h.window_runs(runs, NOW)] == [3]
 
 
 def test_the_sample_is_capped_to_the_newest_runs() -> None:
     runs = [_run(n, n, "success") for n in range(h.SAMPLE_SIZE + 5)]
-    sampled = h.sample_runs(runs, NOW)
-    assert len(sampled) == h.SAMPLE_SIZE
-    assert sampled[0].run_id == 0
+    result = _judge(runs, [])
+    assert result.evaluated == h.SAMPLE_SIZE
 
 
 def test_a_small_sample_is_not_judged_on_the_ratio() -> None:
@@ -296,7 +296,7 @@ def test_a_small_sample_is_not_judged_on_the_ratio() -> None:
 def test_a_failed_run_without_job_data_is_not_judged() -> None:
     runs = [_run(1, 1, "failure")]
     with pytest.raises(h.InputError, match="no job data"):
-        h.assess(h.sample_runs(runs, NOW), {})
+        h.assess(h.window_runs(runs, NOW), {})
 
 
 def test_no_runs_is_healthy_and_says_so() -> None:
@@ -501,3 +501,265 @@ def test_cli_missing_job_data_is_not_judged(
     code = h.main(["judge", "--runs", runs_file, "--jobs", jobs_file, "--now", now])
     assert code == 2
     assert "not judged" in capsys.readouterr().out
+
+
+# AT-4857: a run the aggregate ended as superseded posted nothing by design
+# (aggregate_reviews.py _exit_head_superseded); like a cancelled run it did
+# not review the current head, so it is left out of the sample, never
+# counted as an outage.
+SUPERSEDED_RUN_ID = 51532951150
+SUPERSEDED_FIXTURE = (
+    Path(__file__).parent / "fixtures" / "review-run-51532951150-head-superseded.jsonl"
+)
+HEAD_SUPERSEDED = (
+    "head superseded; the run reviewing the current commit posts the verdict"
+    " for this PR -- no verdict posted"
+)
+CANCELLED_BEFORE_REVIEW = (
+    "run cancelled before any reviewer produced a review (claude, codex"
+    " recorded external_cancel) -- no verdict posted"
+)
+# aggregate_reviews.py's carry-over mismatch: it also posts no verdict, but
+# as an error the operator must see, not as a superseded head.
+CARRY_OVER_MISMATCH = (
+    "prepare carried an approval over, but the record does not match this"
+    " run's roster, diff id or configuration id; no verdict posted (AT-4820)"
+)
+EXIT_1 = "Process completed with exit code 1."
+
+
+def _superseded_jobs(
+    run_id: int, notice: str = HEAD_SUPERSEDED
+) -> list[dict[str, object]]:
+    """Only the aggregate failed, at its verdict step; finish succeeded."""
+    return [
+        _job(run_id, AGGREGATE_JOB, h.VERDICT_STEP),
+        _annotation(run_id, EXIT_1, notice),
+    ]
+
+
+def _cli_judge(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    runs: list[dict[str, object]],
+    jobs: list[dict[str, object]],
+) -> tuple[int, str]:
+    runs_file = _write_jsonl(tmp_path / "runs.jsonl", runs)
+    jobs_file = _write_jsonl(tmp_path / "jobs.jsonl", jobs)
+    now = NOW.strftime("%Y-%m-%dT%H:%M:%SZ")
+    code = h.main(["judge", "--runs", runs_file, "--jobs", jobs_file, "--now", now])
+    return code, capsys.readouterr().out.strip()
+
+
+def test_the_real_superseded_run_is_excluded_from_both_paths(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Positive control: runner run 51532951150 as fetch_review_run_jobs
+    builds it -- every job, the bare run_id record, and the aggregate's
+    annotations as the check-runs API returned them on 2026-12-24."""
+    run = {
+        "id": SUPERSEDED_RUN_ID,
+        "created_at": "2026-12-24T07:08:11Z",
+        "status": "completed",
+        "conclusion": "failure",
+    }
+    jobs = h.load_records(SUPERSEDED_FIXTURE.read_text(encoding="utf-8"))
+    runs_file = _write_jsonl(tmp_path / "runs.jsonl", [run])
+    jobs_file = str(SUPERSEDED_FIXTURE)
+    assert h.main(["count", "--runs", runs_file, "--jobs", jobs_file]) == 0
+    assert capsys.readouterr().out.strip() == "0 0"
+    now = "2026-12-24T08:00:00Z"
+    assert (
+        h.main(["judge", "--runs", runs_file, "--jobs", jobs_file, "--now", now]) == 0
+    )
+    out = capsys.readouterr().out
+    assert "1 superseded run(s) excluded" in out
+    assert "failed as infrastructure" not in out
+    assert h.is_superseded(h.failed_jobs_by_run(jobs)[SUPERSEDED_RUN_ID])
+
+
+def test_a_burst_of_superseded_runs_does_not_flag_the_streak(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """2026-12-17T05:11Z: the five newest runs were all superseded."""
+    runs = [_run(n, n, "failure") for n in range(h.INFRA_STREAK_THRESHOLD)]
+    runs += [_run(100 + n, 100 + n, "success") for n in range(h.SAMPLE_SIZE)]
+    jobs = [j for n in range(h.INFRA_STREAK_THRESHOLD) for j in _superseded_jobs(n)]
+    code, out = _cli_judge(tmp_path, capsys, runs, jobs)
+    assert code == 0
+    assert out.startswith(f"0/{h.SAMPLE_SIZE} recent review runs")
+    assert f"{h.INFRA_STREAK_THRESHOLD} superseded run(s) excluded" in out
+
+
+def test_superseded_runs_leave_the_sample_and_older_runs_fill_it(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """2026-12-18T17:15Z: 12 of the newest 20 were superseded, 0.60 of the
+    sample. Excluded as a cancelled run is, they make room for older runs."""
+    superseded = 12
+    runs = [_run(n, n, "failure") for n in range(superseded)]
+    runs += [_run(100 + n, 100 + n, "success") for n in range(h.SAMPLE_SIZE)]
+    jobs = [j for n in range(superseded) for j in _superseded_jobs(n)]
+    runs_file = _write_jsonl(tmp_path / "runs.jsonl", runs)
+    now = NOW.strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert h.main(["select", "--runs", runs_file, "--now", now]) == 0
+    assert len(capsys.readouterr().out.split()) == superseded
+    code, out = _cli_judge(tmp_path, capsys, runs, jobs)
+    assert code == 0
+    assert out.startswith(f"0/{h.SAMPLE_SIZE} recent review runs")
+
+
+def _cli_select(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    runs_file: str,
+    jobs: list[dict[str, object]] | None,
+) -> list[str]:
+    argv = ["select", "--runs", runs_file, "--now", NOW.strftime("%Y-%m-%dT%H:%M:%SZ")]
+    if jobs is not None:
+        argv += ["--jobs", _write_jsonl(tmp_path / "fetched.jsonl", jobs)]
+    assert h.main(argv) == 0
+    return capsys.readouterr().out.split()
+
+
+def test_select_reaches_past_the_cap_only_as_far_as_superseded_runs_push_it(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The sample is the newest SAMPLE_SIZE runs that are not superseded,
+    so the runs it needs are known only round by round."""
+    runs = [_run(n, n, "failure") for n in range(3)]
+    runs += [_run(10 + n, 10 + n, "success") for n in range(h.SAMPLE_SIZE - 3)]
+    runs += [_run(90 + n, 90 + n, "failure") for n in range(5)]
+    runs_file = _write_jsonl(tmp_path / "runs.jsonl", runs)
+    assert _cli_select(tmp_path, capsys, runs_file, None) == ["0", "1", "2"]
+    fetched: list[dict[str, object]] = [{"run_id": n} for n in range(3)]
+    fetched += [j for n in range(3) for j in _superseded_jobs(n)]
+    # Three superseded runs left the sample: three older runs fill it.
+    assert _cli_select(tmp_path, capsys, runs_file, fetched) == ["90", "91", "92"]
+    for n in (90, 91, 92):
+        fetched += [*_outage_jobs(n), {"run_id": n}]
+    assert _cli_select(tmp_path, capsys, runs_file, fetched) == []
+
+
+def test_select_in_an_outage_fetches_the_sample_and_no_further(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Nothing is superseded in a hard outage, so the first round is the
+    whole fetch, capped at the sample as before AT-4857: every extra call
+    is one more chance for a failed fetch to turn the flag into 'not
+    evaluated', which the job reports as a notice and not as a failure."""
+    runs = [_run(n, n, "failure") for n in range(h.SAMPLE_SIZE * 3)]
+    runs_file = _write_jsonl(tmp_path / "runs.jsonl", runs)
+    first = _cli_select(tmp_path, capsys, runs_file, None)
+    assert first == [str(n) for n in range(h.SAMPLE_SIZE)]
+    fetched: list[dict[str, object]] = [{"run_id": n} for n in range(h.SAMPLE_SIZE)]
+    fetched += [j for n in range(h.SAMPLE_SIZE) for j in _outage_jobs(n)]
+    assert _cli_select(tmp_path, capsys, runs_file, fetched) == []
+
+
+def test_annotate_skips_jobs_whose_annotations_were_read() -> None:
+    """The fetch loop asks again each round; a job read once is not re-read."""
+    jobs = _superseded_jobs(1) + [_job(2, AGGREGATE_JOB, h.VERDICT_STEP)]
+    assert h.verdict_job_ids(jobs) == [_job_id(2, AGGREGATE_JOB)]
+
+
+def test_a_run_cancelled_before_any_review_is_excluded_too(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The aggregate's other head_superseded caller (AT-3410)."""
+    runs = [_run(1, 1, "failure"), _run(2, 2, "failure")]
+    fetched: list[dict[str, object]] = [{"run_id": 1}, {"run_id": 2}]
+    jobs = _superseded_jobs(1, CANCELLED_BEFORE_REVIEW) + _superseded_jobs(2)
+    jobs += fetched
+    assert _cli_count(tmp_path, capsys, runs, jobs) == (0, "0 0")
+
+
+@pytest.mark.parametrize(
+    "annotations",
+    [(EXIT_1,), (EXIT_1, CARRY_OVER_MISMATCH), (EXIT_1, UNPOSTED_BLOCK)],
+    ids=["no-notice", "carry-over-mismatch", "unposted-block"],
+)
+def test_a_verdict_step_failure_without_the_superseded_notice_is_infrastructure(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    annotations: tuple[str, ...],
+) -> None:
+    runs = [_run(1, 1, "failure"), _run(2, 2, "failure")]
+    jobs: list[dict[str, object]] = []
+    for n in (1, 2):
+        jobs += [_job(n, AGGREGATE_JOB, h.VERDICT_STEP), _annotation(n, *annotations)]
+    assert _cli_count(tmp_path, capsys, runs, jobs) == (0, "2 0")
+
+
+def test_a_superseded_notice_beside_another_failed_job_is_infrastructure(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The notice explains the aggregate's exit, not a reviewer that broke."""
+    install = "Install trusted Copilot CLI"
+    copilot = "review / review-4-s / copilot review"
+    runs = [_run(1, 1, "failure"), _run(2, 2, "failure")]
+    jobs = _superseded_jobs(1) + [_job(1, copilot, install)]
+    jobs += _superseded_jobs(2) + [_job(2, h.FINISH_JOB, h.FINISH_STEP)]
+    assert _cli_count(tmp_path, capsys, runs, jobs) == (0, "2 0")
+    failed = h.failed_jobs_by_run(jobs)
+    assert not h.is_superseded(failed[1])
+    assert h.failure_label(failed[1]) == f"{copilot} / {install}"
+
+
+def _string_literals(tree: ast.AST) -> list[str]:
+    """Every string literal, an f-string as its literal parts joined. The
+    parser has already joined adjacent literals, so a reformat that rewraps
+    them changes nothing here."""
+    parts = {
+        id(v)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.JoinedStr)
+        for v in node.values
+    }
+    found: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.JoinedStr):
+            text = ""
+            for v in node.values:
+                if isinstance(v, ast.Constant) and isinstance(v.value, str):
+                    text += v.value
+            found.append(text)
+        elif (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and id(node) not in parts
+        ):
+            found.append(node.value)
+    return found
+
+
+def test_the_superseded_notice_is_the_aggregate_s_own() -> None:
+    """Tie the matched suffix to the one function that writes it, and its
+    callers to the two this module was written against: a third caller is a
+    new reason to post nothing, to be judged before it is excluded."""
+    source = (Path(h.__file__).parent / "aggregate_reviews.py").read_text(
+        encoding="utf-8"
+    )
+    tree = ast.parse(source)
+    literals = _string_literals(tree)
+    writers = [s for s in literals if s.endswith(h.HEAD_SUPERSEDED_SUFFIX)]
+    assert writers == ["::notice title=Aggregate::" + h.HEAD_SUPERSEDED_SUFFIX]
+    (exit_def,) = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "_exit_head_superseded"
+    ]
+    assert h.HEAD_SUPERSEDED_SUFFIX in (ast.get_source_segment(source, exit_def) or "")
+    calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_exit_head_superseded"
+    ]
+    assert len(calls) == 2
+    assert any(HEAD_SUPERSEDED.startswith(s) for s in literals if s.startswith("head "))
+    assert HEAD_SUPERSEDED.endswith(h.HEAD_SUPERSEDED_SUFFIX)
+    assert CANCELLED_BEFORE_REVIEW.endswith(h.HEAD_SUPERSEDED_SUFFIX)
+    assert not CARRY_OVER_MISMATCH.endswith(h.HEAD_SUPERSEDED_SUFFIX)
+    assert any(s.endswith("; no verdict posted (AT-4820)") for s in literals)

@@ -540,21 +540,29 @@ jobs:
           # run and job ids are integers the script printed, kept in files.
           # $1 is the repository slug; the rest are extra select arguments.
           # Non-zero when any fetch failed: the runs are then not judged.
+          # A superseded run leaves the sample (AT-4857), so select is asked
+          # again with what was fetched and names only the runs the sample
+          # now reaches; it ends by printing nothing. Each round fetches at
+          # least one run it never named before, so the loop is bounded by
+          # the runs listed.
           fetch_review_run_jobs() {
             local repo=$1 runs=$2 jobs=$3 failed_ids verdict_ids run_id job_id messages
             shift 3
-            failed_ids=$(python3 "$RUN_HEALTH" select --runs "$runs" "$@") || return 1
-            for run_id in $failed_ids; do
-              gh api --paginate "repos/${repo}/actions/runs/${run_id}/jobs?per_page=100" \
-                --jq '.jobs[] | {run_id, id, name, conclusion, steps: [.steps[]? | {name, conclusion}]}' >> "$jobs" \
-                || return 1
-              printf '{"run_id": %s}\n' "$run_id" >> "$jobs"
-            done
-            verdict_ids=$(python3 "$RUN_HEALTH" annotate --jobs "$jobs") || return 1
-            for job_id in $verdict_ids; do
-              messages=$(gh api "repos/${repo}/check-runs/${job_id}/annotations?per_page=100" \
-                --jq '[.[] | .message]') || return 1
-              printf '{"job_id": %s, "annotations": %s}\n' "$job_id" "$messages" >> "$jobs"
+            : >> "$jobs"
+            while failed_ids=$(python3 "$RUN_HEALTH" select --runs "$runs" --jobs "$jobs" "$@") || return 1
+              [ -n "$failed_ids" ]; do
+              for run_id in $failed_ids; do
+                gh api --paginate "repos/${repo}/actions/runs/${run_id}/jobs?per_page=100" \
+                  --jq '.jobs[] | {run_id, id, name, conclusion, steps: [.steps[]? | {name, conclusion}]}' >> "$jobs" \
+                  || return 1
+                printf '{"run_id": %s}\n' "$run_id" >> "$jobs"
+              done
+              verdict_ids=$(python3 "$RUN_HEALTH" annotate --jobs "$jobs") || return 1
+              for job_id in $verdict_ids; do
+                messages=$(gh api "repos/${repo}/check-runs/${job_id}/annotations?per_page=100" \
+                  --jq '[.[] | .message]') || return 1
+                printf '{"job_id": %s, "annotations": %s}\n' "$job_id" "$messages" >> "$jobs"
+              done
             done
           }
 
