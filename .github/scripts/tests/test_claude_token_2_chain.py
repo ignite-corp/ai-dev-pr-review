@@ -474,3 +474,15 @@ def test_token_2s_log_path_is_worked_out_once() -> None:
         'echo "exec_file=$EXEC_FILE" >> "$GITHUB_OUTPUT"'
         in (steps["oauth2-limit"]["run"])
     )
+
+
+def test_self_review_passes_token_2_to_the_orchestrator() -> None:
+    """Self-review gets the chain too: its local orchestrator declares the secret."""
+    self_review = load(ROOT / ".github/workflows/self-review.yml")
+    orchestrator = ROOT / ".github/workflows/base-ai-review-orchestrator.yml"
+    # PyYAML reads the `on:` key as True.
+    declared = yaml.safe_load(orchestrator.read_text())[True]["workflow_call"]
+    assert "CLAUDE_CODE_OAUTH_TOKEN_2" in declared["secrets"]
+    assert self_review["jobs"]["review"]["secrets"]["CLAUDE_CODE_OAUTH_TOKEN_2"] == (
+        "${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}"
+    )
