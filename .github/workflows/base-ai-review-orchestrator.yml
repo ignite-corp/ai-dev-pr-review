@@ -82,6 +82,17 @@ on:
         required: false
         type: string
         default: ""
+      # Approval carry-over (AT-4820). The LENS runner passes the record it
+      # wrote on an earlier approved head's check; every other caller leaves
+      # it empty and every head is reviewed in full, exactly as before.
+      # Like skip_reason, it lets the caller end the round without an LLM
+      # review, so it opens no path the calling workflow did not already
+      # have: protect that workflow (README, input table).
+      carry_over_from:
+        description: "Carry-over record of an earlier approved head of this PR (AT-4820). When this head's own diff and review configuration match it, no reviewer runs and the approval is posted again on this head. Empty (the default) reviews in full"
+        required: false
+        type: string
+        default: ""
     secrets:
       OPENAI_API_KEY:
         required: false
@@ -152,6 +163,7 @@ jobs:
       pr_size_limit: ${{ inputs.pr_size_limit }}
       review_mode: ${{ inputs.review_mode }}
       allow_auto_approve: ${{ inputs.allow_auto_approve }}
+      carry_over_from: ${{ inputs.carry_over_from }}
     secrets:
       # Read only when target_repo names another repository: prepare mints
       # the App token that reaches the target's PR from it (AT-2520).
@@ -449,6 +461,10 @@ jobs:
       excluded_count: ${{ needs.prepare.outputs.excluded_count }}
       excluded_paths: ${{ needs.prepare.outputs.excluded_paths }}
       binary_paths: ${{ needs.prepare.outputs.binary_paths }}
+      carry_over_from: ${{ inputs.carry_over_from }}
+      carried_from: ${{ needs.prepare.outputs.carried_from }}
+      diff_id: ${{ needs.prepare.outputs.diff_id }}
+      config_id: ${{ needs.prepare.outputs.config_id }}
       claude_result: >-
         ${{ (needs.prepare.outputs.reviewer_1 == 'claude' && ((inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.review-1-s.result || needs.review-1-p.result)) ||
         (needs.prepare.outputs.reviewer_2 == 'claude' && ((inputs.review_mode || vars.REVIEW_MODE || 'parallel') == 'sequential' && needs.review-2-s.result || needs.review-2-p.result)) ||

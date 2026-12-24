@@ -38,6 +38,7 @@ THIRD_PARTY_ROOTS = frozenset({"yaml", "google"})
 STDLIB_ONLY_SCRIPTS = (
     "actual_models",
     "aggregate_reviews",
+    "carry_over",
     "codex_review_auth",
     "extract_claude_review",
     "extract_codex_json",
