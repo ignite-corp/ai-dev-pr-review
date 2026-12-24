@@ -1,6 +1,6 @@
 name: ruleset-audit
 
-# Consumer ruleset config lives ONLY in the private org secret RULESET_CONFIG,
+# Consumer ruleset config lives ONLY in the repository secret RULESET_CONFIG,
 # never in this public repo. This workflow runs in a PUBLIC repo, so its Actions
 # logs are public; because the config is a secret, Actions masks its value
 # wherever it would otherwise be echoed (including the step env listing).

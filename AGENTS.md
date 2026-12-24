@@ -19,14 +19,15 @@ keys; they were groomed and closed that day.
 This repo owns reviewer infrastructure AND consumer fleet management for the tracked consumers.
 
 ### Rulesets are code
-GitHub Rulesets for the tracked consumers are stored in the PRIVATE org secret `RULESET_CONFIG` (scoped to this repo), shape `{"<repo>": {"id": <int>, "ruleset": {<body>}}, ...}`. A secret (not a variable) is used so Actions masks the value wherever a workflow would otherwise echo it. `ruleset-sync.yml` / `ruleset-audit.yml` read the secret and report progress by index only.
+GitHub Rulesets for the tracked consumers are stored in the repository secret `RULESET_CONFIG` of this repo, shape `{"<repo>": {"id": <int>, "ruleset": {<body>}}, ...}`. A secret (not a variable) is used so Actions masks the value wherever a workflow would otherwise echo it. `ruleset-sync.yml` / `ruleset-audit.yml` read the secret and report progress by index only.
 
 - **Never edit rulesets via the GitHub UI.** The UI has a footgun: required status checks added as "Any source" (integration_id=null) silently never match check_runs, leaving PRs permanently BLOCKED. See AT-1270.
-- To change a ruleset: edit the `RULESET_CONFIG` org secret, then run `ruleset-sync.yml` manually (workflow_dispatch). A secret change fires no event, so the sync is not automatic.
+- To change a ruleset: edit the `RULESET_CONFIG` repository secret, then run `ruleset-sync.yml` manually (workflow_dispatch). A secret change fires no event, so the sync is not automatic.
 - **The secret is write-only.** Unlike the old org variable it cannot be read back (`gh api ... --jq .value` returns metadata, not the value), so every edit is a full-value rewrite starting from the operator-held canonical copy of the JSON.
-- Write it back from stdin: `gh secret set RULESET_CONFIG --org <org> --visibility selected --repos <this repo> < config.json`. Re-pass `--visibility` / `--repos` every time or the scoping resets, and pass the value explicitly - `gh secret set` does not read a same-named env var.
-- No canonical copy at hand? One consumer's stored body can be rebuilt from its live ruleset with `gh api repos/<org>/<repo>/rulesets/<id> | jq -S '{name,target,enforcement,conditions,rules,bypass_actors}'` - the exact projection `ruleset-audit.yml` compares. The consumer list itself is NOT recoverable this way, so keep a copy of it outside the secret.
+- Write it back from stdin: `gh secret set RULESET_CONFIG -R <this repo> < config.json`. Pass the value explicitly - `gh secret set` does not read a same-named env var.
+- No canonical copy at hand? One consumer's stored body can be rebuilt from its live ruleset with `gh api repos/<org>/<repo>/rulesets/<id> | jq -S '{name,target,enforcement,conditions,rules,bypass_actors}'` - the exact projection `ruleset-audit.yml` compares. Once the consumer list is known, the full value can be rebuilt the same way, consumer by consumer (`gh api repos/<org>/<repo>/rulesets` lists a repo's ruleset IDs). The consumer list itself is NOT recoverable this way, so keep a copy of it outside the secret.
 - Drift detection runs nightly via `ruleset-audit.yml`. Live vs stored divergence fails the workflow (only generic schema key paths are logged in the public repo; investigate privately).
+- A deliberate ruleset change updates the secret in the same motion. `ruleset-audit.yml` was red every night from 2026-12-10 to 2026-12-24 because the secret was not updated after deliberate ruleset changes.
 - New tracked repo: add a `<repo>: {id, ruleset}` entry to `RULESET_CONFIG` (full-value rewrite, as above). No workflow code change needed.
 
 ### What the public tree exposes (AT-1956)
