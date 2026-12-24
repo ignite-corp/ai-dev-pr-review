@@ -856,7 +856,8 @@ class TestPrepareStep:
         outputs = _prepare_workflow()["jobs"]["prepare"]["outputs"]
         assert outputs["skip"] == (
             "${{ steps.size-check.outputs.skip == 'true'"
-            " || steps.policy.outputs.policy_skipped == 'true' }}"
+            " || steps.policy.outputs.policy_skipped == 'true'"
+            " || steps.carry.outputs.carried_from != '' }}"
         )
         assert outputs["size_skipped"] == "${{ steps.size-check.outputs.skip }}"
         assert outputs["policy_skipped"] == "${{ steps.policy.outputs.policy_skipped }}"

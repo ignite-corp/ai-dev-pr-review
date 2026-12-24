@@ -79,7 +79,7 @@ def test_full_review_exports_the_exact_target_and_posted_result(
     aggregate.main()
     result = read_result(result_round)
     assert result == {
-        "version": 2,
+        "version": 3,
         "target_repo": "target/repository",
         "pr_number": "42",
         "head_sha": "a" * 40,
@@ -92,6 +92,9 @@ def test_full_review_exports_the_exact_target_and_posted_result(
         "policy_skipped": False,
         "posted": True,
         "quota_unavailable": [],
+        "diff_id": "",
+        "config_id": "",
+        "carried_from": "",
     }
 
 
@@ -348,7 +351,7 @@ def test_trusted_quota_code_reaches_quota_unavailable(
     copilot_round.setenv("REVIEWER_FAILURE_COPILOT", QUOTA_CODE)
     aggregate.main()
     result = read_result(result_round)
-    assert result["version"] == 2
+    assert result["version"] == 3
     assert result["quota_unavailable"] == ["copilot"]
     # Nothing else moves: copilot stays missing and partial, and the
     # verdict still comes from the one existing approval quorum.

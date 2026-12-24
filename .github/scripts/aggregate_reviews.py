@@ -36,7 +36,7 @@ import re
 import subprocess
 import sys
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, NamedTuple, NoReturn, TypeGuard, cast
 
@@ -44,6 +44,18 @@ from typing import Any, NamedTuple, NoReturn, TypeGuard, cast
 # aggregate runs with no `pip install` (AT-2510), and
 # test_actions_path_imports.py holds actual_models to that.
 from actual_models import FIELD as ACTUAL_MODELS_FIELD, sanitize as sanitize_models
+
+# The carry-over record and the response quorum have one home, read by
+# prepare and by this aggregate alike (AT-4820).
+from carry_over import (
+    Candidate,
+    approval_quorum,
+    minimum_responses,
+    is_config_id,
+    is_diff_id,
+    parse_candidate,
+    refusal,
+)
 
 # The payload-shape pair is written once, in github_pr_support, so the two
 # reviewer shims can gate their direct-write path on the SAME test this
@@ -305,7 +317,7 @@ def _has_early_exit(available: dict[str, dict[str, Any]]) -> bool:
 
 def _minimum_reviewers_for_verdict() -> int:
     """Require ceil(N/2) usable responses from the configured roster (AT-3164)."""
-    return (len(REVIEWERS) + 1) // 2
+    return minimum_responses(len(REVIEWERS))
 
 
 def _has_approval_quorum(available: dict[str, dict[str, Any]]) -> bool:
@@ -324,9 +336,7 @@ def _has_approval_quorum(available: dict[str, dict[str, Any]]) -> bool:
     shipped N = 3 roster, all three responses remain required, so its formal
     approval behavior is unchanged.
     """
-    return len(REVIEWERS) >= 3 and len(set(available) & set(REVIEWERS)) >= (
-        _minimum_reviewers_for_verdict() + 1
-    )
+    return approval_quorum(len(REVIEWERS), len(set(available) & set(REVIEWERS)))
 
 
 _PARTIAL_SUMMARY_PREFIX = "partial:"
@@ -944,6 +954,9 @@ POLICY_SKIP_MARKER = "<!-- lens:skipped reason=policy-excluded-only files={n} --
 # without this reviewer, this one means no round ran at all, and a gate
 # reading a zero roster on a green run has only the reason to tell them apart.
 POLICY_SKIP_ROSTER_REASON = "skipped (policy)"
+# Roster reason on a carried approval (AT-4820): no reviewer ran on this
+# head. Not benign by default: a gate that accepts carried approvals says so.
+CARRIED_OVER_ROSTER_REASON = "skipped (carried over)"
 
 
 def _excluded_paths() -> list[str]:
@@ -3390,9 +3403,136 @@ def _exit_head_superseded(result: dict[str, Any], why: str) -> NoReturn:
     sys.exit(1)
 
 
-# 54 statements: the gate PLR0915 is being switched on here catches a
-# function AT-2553 and AT-3023 grew, and AT-3114 added the merge-block call
-# (its body is _exit_if_verdict_blocks_merge). Splitting
+def _env_id(name: str, valid: Callable[[object], bool]) -> str:
+    value = os.environ.get(name, "").strip()
+    return value if valid(value) else ""
+
+
+CARRIED_OVER_REASON = "carried_over"
+CARRIED_SEGMENT = "carried over from "
+_SHORT_SHA_LEN = 12
+
+
+def format_carried_summary(candidate: Candidate, diff_id: str, config_id: str) -> str:
+    """The approval carried to this head, in a normal approve verdict's shape.
+
+    The bold Result is the one format_summary writes for a full-quorum
+    approval -- the origin round's ``N/M reviewers`` and its quota-exempt
+    segment, both from the record -- so the pr-response-cycle gate's
+    headline_roster reads it as it reads any approval, followed by a
+    ``carried over from <origin>`` segment that says it is not this head's
+    own round. The record's names are validated reviewer names, and the
+    ids are hex, so nothing a PR wrote reaches the body.
+    """
+    exempt = [name for name in REVIEWERS if name in candidate.quota_unavailable]
+    fraction = f"{len(candidate.responded)}/{len(candidate.expected)}"
+    origin = candidate.origin_head[:_SHORT_SHA_LEN]
+    label = f"Approved | {fraction} reviewers"
+    if exempt:
+        label += f" | {QUOTA_EXEMPT_SEGMENT}{', '.join(exempt)}"
+    label += f" | {CARRIED_SEGMENT}{origin}"
+    reason = (
+        f"{fraction} LLM responses on {origin} -- carried over, no LLM review"
+        " ran on this head"
+    )
+    return "\n".join(
+        [
+            REVIEW_MARKER,
+            "## [bot] Multi-LLM Review Summary",
+            "",
+            f"**Result: [OK] {label}** -- {reason}",
+            "",
+            "---",
+            "",
+            "This head's own diff -- `git diff <base>...<head>` from its"
+            " merge-base, unfiltered -- is identical to the diff of"
+            f" `{candidate.origin_head}`, whose approval the caller's"
+            " carry-over record reports, and the review configuration is"
+            " unchanged, so that approval is carried over to this head"
+            " (AT-4820). This workflow did not check the record against the"
+            " origin head's own review. No reviewer ran on this"
+            " head. The origin round's findings and threads still stand;"
+            " what merged into the base branch since then has not been"
+            " reviewed together with this PR.",
+            "",
+            f"- Origin head: `{candidate.origin_head}`",
+            f"- Diff id (raw diff listing object id): `{diff_id}`",
+            f"- Review configuration id: `{config_id}`",
+        ]
+    )
+
+
+def _post_carried_verdict(result: dict[str, Any]) -> None:
+    """Post the approval prepare carried over, or fail without posting.
+
+    prepare decided; this re-reads the record it decided on and holds it to
+    the same facts, so a run whose inputs disagree -- or a record no full
+    round could have written -- fails red instead of approving. The verdict
+    is only ever a formal approval: with formal reviews off, prepare does
+    not carry, and a setting changed between the two jobs fails here. The
+    roster outputs are written as on every green path, with every reviewer
+    missing for the carried-over reason; review_result carries the record's
+    facts. The rules are carry_over.refusal's, the same prepare applied.
+    """
+    origin = os.environ.get("CARRIED_FROM", "").strip()
+    candidate = parse_candidate(os.environ.get("CARRY_OVER_FROM", ""))
+    if (
+        candidate is None
+        or candidate.origin_head != origin
+        or refusal(
+            candidate,
+            reviewers=tuple(REVIEWERS),
+            diff_id=result["diff_id"],
+            config_id=result["config_id"],
+            # Formal reviews are judged on their own below, with their own
+            # message; every other rule is prepare's.
+            auto_approve=True,
+        )
+        is not None
+    ):
+        print(
+            "::error title=Carry-over::prepare carried an approval over, but"
+            " the record does not match this run's roster, diff id or"
+            " configuration id; no verdict posted (AT-4820)",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if _is_comment_only():
+        print(
+            "::error title=Carry-over::formal verdict reviews are off for this"
+            " run; a carried approval is never posted as a comment, and no"
+            " verdict was posted (AT-4820)",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    result.update(
+        reason=CARRIED_OVER_REASON,
+        carried_from=candidate.origin_head,
+        responded=list(candidate.responded),
+        partial=list(candidate.quota_unavailable),
+        quota_unavailable=list(candidate.quota_unavailable),
+    )
+    # The four roster outputs, as on every green path; nobody responded on
+    # this head, so each reviewer is missing for the carried-over reason.
+    write_reviewer_roster({}, {name: CARRIED_OVER_ROSTER_REASON for name in REVIEWERS})
+    _post_recorded_verdict(
+        result,
+        format_carried_summary(candidate, result["diff_id"], result["config_id"]),
+        "approve",
+        comment_only=False,
+        # Asserted by the record, not measured: it carries no major count,
+        # and the AT-4820 contract has the runner write one only for a round
+        # its check accepted,
+        # which requires zero unreviewed majors (README, review_result).
+        unreviewed_majors=0,
+    )
+    print(f"Final verdict: approve -- carried over from {candidate.origin_head}")
+
+
+# 57 statements: the gate PLR0915 is being switched on here catches a
+# function AT-2553 and AT-3023 grew, AT-3114 added the merge-block call
+# (its body is _exit_if_verdict_blocks_merge), and AT-4820 the carried-path
+# dispatch (its body is _post_carried_verdict). Splitting
 # it belongs with a change to this module, as for format_summary above
 # (AT-2420).
 def _aggregate(result: dict[str, Any]) -> None:  # noqa: PLR0915
@@ -3461,6 +3601,10 @@ def _aggregate(result: dict[str, Any]) -> None:  # noqa: PLR0915
         # already made these PRs unmergeable); this only makes it visible.
         sys.exit(1)
 
+    if os.environ.get("CARRIED_FROM", "").strip():
+        _post_carried_verdict(result)
+        return
+
     policy_skip = _policy_skip_details()
     if policy_skip is not None:
         result["reason"] = "policy_skipped"
@@ -3481,10 +3625,11 @@ def _aggregate(result: dict[str, Any]) -> None:  # noqa: PLR0915
             f"Final verdict: none -- review skipped, {len(policy_skip)}"
             " policy-excluded file(s) only"
         )
-        # The only path that ends green having reached no reviewer, so the
-        # only one where a gate reads these counts -- and an absent output is
-        # an empty string, not a zero, to whatever comparison it feeds. The
-        # three paths above exit 1 and deliberately emit nothing: a red run
+        # One of the two paths that end green having reached no reviewer
+        # (the other is a carried approval, AT-4820, which returns above and
+        # writes its own roster), so where a gate reads these counts -- and an
+        # absent output is an empty string, not a zero, to whatever comparison
+        # it feeds. The three red paths above exit 1 and emit nothing: a red run
         # already blocks on its conclusion, and a roster for a round that
         # never ran would assert a coverage figure about this PR that no
         # reviewer was ever asked to produce. On a superseded head that
@@ -3631,7 +3776,7 @@ def main() -> None:
     # Defaults describe an interrupted/failed aggregate, not an approving
     # round. Never copy model summaries, issues or provider errors here.
     result: dict[str, Any] = {
-        "version": 2,
+        "version": 3,
         "target_repo": os.environ.get("GITHUB_REPOSITORY", ""),
         "pr_number": os.environ.get("PR_NUMBER", ""),
         "head_sha": os.environ.get("HEAD_SHA", ""),
@@ -3644,6 +3789,11 @@ def main() -> None:
         "policy_skipped": False,
         "posted": False,
         "quota_unavailable": [],
+        # Version 3 (AT-4820): this head's ids as prepare computed them, and
+        # the head an approval was carried from; "" when unknown or not.
+        "diff_id": _env_id("DIFF_ID", is_diff_id),
+        "config_id": _env_id("CONFIG_ID", is_config_id),
+        "carried_from": "",
     }
     try:
         _aggregate(result)

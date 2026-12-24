@@ -57,7 +57,8 @@
 # git >= 2.40; an older git fails the step here instead of diffing.
 #
 # Env: BASE_REF, HEAD_SHA, PR_NUMBER, GITHUB_REPOSITORY, GH_TOKEN,
-#      PR_MERGED ("true" once merged), MERGE_COMMIT_SHA (empty unless merged).
+#      PR_MERGED ("true" once merged), MERGE_COMMIT_SHA (empty unless merged),
+#      DIFF_ID_OUT (optional; see the end of this script).
 set -euo pipefail
 
 OUT="pr.diff"
@@ -138,3 +139,30 @@ if [ ! -s "$OUT" ]; then
   exit 1
 fi
 echo "pr.diff: $(wc -l < "$OUT") lines via ${STRATEGY}"
+
+# The diff id carry_over.py compares (AT-4820), written to DIFF_ID_OUT when
+# that is set: the git object id of the PR's raw diff listing,
+# `--raw -z --no-renames --no-abbrev` over the same open-PR
+# `origin/<base>...<head>` range as above, unfiltered (before lens-ignore).
+# The listing names every touched path with its old and new mode and blob,
+# so two ids are equal only when every touched file has the same path, mode
+# and content before and after. A content patch alone is not enough: a
+# patch id drops hunk headers, so one edit at two places with identical
+# surroundings would share it, and a mode-only change or a pure rename has
+# no content hunk at all, so a base edit under it would not show. A base
+# change to a file the PR touches therefore reviews the head again. An
+# empty diff, a merged PR, or any failure writes an empty id, which carries
+# nothing over; it never fails this step.
+if [ -n "${DIFF_ID_OUT:-}" ]; then
+  DIFF_ID=""
+  if [ "$PR_MERGED" != "true" ] && RAW_LISTING=$(mktemp); then
+    if review_diff --no-patch --raw -z --no-renames --no-abbrev \
+      "origin/${BASE_REF}...${HEAD_SHA}" > "$RAW_LISTING" \
+      && [ -s "$RAW_LISTING" ]; then
+      DIFF_ID=$(GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+        git hash-object --no-filters -- "$RAW_LISTING") || DIFF_ID=""
+    fi
+    rm -f -- "$RAW_LISTING"
+  fi
+  printf '%s\n' "$DIFF_ID" > "$DIFF_ID_OUT" || true
+fi

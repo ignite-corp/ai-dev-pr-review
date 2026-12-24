@@ -122,6 +122,26 @@ on:
         required: false
         default: ""
         description: "Paths pr.diff carries as binary, one per line; empty when none (AT-3593)"
+      carry_over_from:
+        type: string
+        required: false
+        default: ""
+        description: "The carry-over record the caller passed to prepare (AT-4820); read only when carried_from is set"
+      carried_from:
+        type: string
+        required: false
+        default: ""
+        description: "prepare's carried_from: the head whose approval is carried to this head; empty when this head was reviewed (AT-4820)"
+      diff_id:
+        type: string
+        required: false
+        default: ""
+        description: "prepare's diff_id, reported in review_result; empty when unknown (AT-4820)"
+      config_id:
+        type: string
+        required: false
+        default: ""
+        description: "prepare's config_id, reported in review_result; empty when unknown (AT-4820)"
       claude_result:
         type: string
         required: false
@@ -628,6 +648,12 @@ jobs:
           EXCLUDED_COUNT: ${{ inputs.excluded_count }}
           EXCLUDED_PATHS: ${{ inputs.excluded_paths }}
           BINARY_PATHS: ${{ inputs.binary_paths }}
+          # Approval carry-over (AT-4820): prepare decided, this re-reads the
+          # record and posts the carried approval instead of a round's.
+          CARRY_OVER_FROM: ${{ inputs.carry_over_from }}
+          CARRIED_FROM: ${{ inputs.carried_from }}
+          DIFF_ID: ${{ inputs.diff_id }}
+          CONFIG_ID: ${{ inputs.config_id }}
           # The identity the aggregate's own verdict comments are posted
           # under. Nothing in aggregate_reviews.py reads it today: the stale
           # fold keys on the review marker since AT-2599, so a superseded
@@ -678,4 +704,10 @@ jobs:
           BLOCK_MERGE_ON_VERDICT: ${{ vars.BLOCK_MERGE_ON_VERDICT || 'false' }}
         run: |
           export GITHUB_REPOSITORY="${LENS_TARGET_REPOSITORY:?missing resolved target repository}"
+          # A pinned checkout that predates carry-over would read a carried
+          # head as a round whose reviewers all failed; refuse it instead.
+          if [ -n "$CARRIED_FROM" ] && [ ! -f .ai-dev-pr-review/.github/scripts/carry_over.py ]; then
+            echo "::error title=Carry-over::prepare carried an approval over, but the pinned scripts checkout predates carry_over.py; no verdict posted (AT-4820)"
+            exit 1
+          fi
           python .ai-dev-pr-review/.github/scripts/aggregate_reviews.py

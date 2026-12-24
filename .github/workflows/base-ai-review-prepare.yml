@@ -46,6 +46,11 @@ on:
         required: false
         type: string
         default: ""
+      carry_over_from:
+        description: "A carry-over record of an earlier approved head of this PR (AT-4820); empty reviews in full, as before. See carry_over.py"
+        required: false
+        type: string
+        default: ""
     secrets:
       REVIEWER_APP_PRIVATE_KEY:
         required: false
@@ -67,7 +72,7 @@ on:
         description: "Reviewer in configured slot 4, empty when unused"
         value: ${{ jobs.prepare.outputs.reviewer_4 }}
       skip:
-        description: "Whether to skip review: the PR is too large, or every changed file is policy-excluded. The reviewer jobs gate on this; size_skipped and policy_skipped say which"
+        description: "Whether to skip review: the PR is too large, every changed file is policy-excluded, or an approval was carried over. The reviewer jobs gate on this; size_skipped, policy_skipped and carried_from say which"
         value: ${{ jobs.prepare.outputs.skip }}
       size_skipped:
         description: "'true' when the review was skipped because the PR exceeded a size limit (size_exceeded names which)"
@@ -129,6 +134,15 @@ on:
       pr_author:
         description: "PR author login in the webhook spelling (a bot is `dependabot[bot]`). Empty whenever the refs step did not run -- the size gate skipped the review, or the job failed before it -- and an empty author selects the stricter human thresholds downstream"
         value: ${{ jobs.prepare.outputs.pr_author }}
+      diff_id:
+        description: "git object id of the PR's unfiltered raw diff listing (every touched path, mode and blob, before and after); empty when unknown (AT-4820)"
+        value: ${{ jobs.prepare.outputs.diff_id }}
+      config_id:
+        description: "sha256 of the review configuration (scripts checkout commit, roster, prompts, lens-ignore, verdict policy); empty when unknown (AT-4820)"
+        value: ${{ jobs.prepare.outputs.config_id }}
+      carried_from:
+        description: "The head whose approval carry_over_from carried to this head; empty when the head is reviewed (AT-4820)"
+        value: ${{ jobs.prepare.outputs.carried_from }}
 
 permissions:
   contents: read
@@ -152,8 +166,10 @@ jobs:
       # A boolean expression renders as the string `true` / `false`, which is
       # what the orchestrator's `== 'false'` gates compare against. The policy
       # step does not run on a size skip, so its output is empty there and
-      # the comparison is false; the size side carries that case.
-      skip: ${{ steps.size-check.outputs.skip == 'true' || steps.policy.outputs.policy_skipped == 'true' }}
+      # the comparison is false; the size side carries that case. A carried
+      # approval runs no reviewer either (AT-4820); its step runs only when
+      # neither skip did, so size_skipped and policy_skipped stay false.
+      skip: ${{ steps.size-check.outputs.skip == 'true' || steps.policy.outputs.policy_skipped == 'true' || steps.carry.outputs.carried_from != '' }}
       size_skipped: ${{ steps.size-check.outputs.skip }}
       policy_skipped: ${{ steps.policy.outputs.policy_skipped }}
       excluded_count: ${{ steps.policy.outputs.excluded_count }}
@@ -174,6 +190,9 @@ jobs:
       size_excluded_files: ${{ steps.size-check.outputs.excluded_files }}
       size_excluded_paths: ${{ steps.size-check.outputs.excluded_paths }}
       pr_author: ${{ steps.refs.outputs.pr_author }}
+      diff_id: ${{ steps.carry.outputs.diff_id }}
+      config_id: ${{ steps.carry.outputs.config_id }}
+      carried_from: ${{ steps.carry.outputs.carried_from }}
     steps:
       # Cross-repository review (AT-2520). `target_repo` names the repository
       # whose PR is reviewed; empty means the caller, which is every
@@ -838,6 +857,10 @@ jobs:
           GIT_AUTH_TOKEN: ${{ steps.target_token.outputs.token || github.token }}
         run: |
           export GITHUB_REPOSITORY="${LENS_TARGET_REPOSITORY:?missing resolved target repository}"
+          # The diff id and the prompt copies below are read by 'Decide
+          # approval carry-over' (AT-4820), from RUNNER_TEMP: outside the
+          # workspace, which is the PR's tree.
+          [ -z "${RUNNER_TEMP:-}" ] || export DIFF_ID_OUT="${RUNNER_TEMP}/lens-diff-id"
           # Actions masks the raw token, not its base64 form; mask the encoded
           # value before anything can print it (actions/checkout does the
           # same for the header it writes). This repository is public.
@@ -967,6 +990,13 @@ jobs:
               echo "::warning title=Default review prompt::${path}: using the ${source}"
             else
               echo "::notice title=Review prompt source::${path}: using the ${source}"
+            fi
+            # The bytes the reviewers get, for the review configuration id
+            # (AT-4820). RUNNER_TEMP is outside the PR's tree. A failed copy
+            # leaves the id empty, which carries nothing; it never fails prepare.
+            if [ -n "${RUNNER_TEMP:-}" ]; then
+              cp "$part" "${RUNNER_TEMP}/lens-prompt-${name}" \
+                || echo "::notice::could not keep ${name} for the review configuration id; no approval is carried over (AT-4820)"
             fi
             cat "$part" >> context.md
             rm -f "$part"
@@ -1154,6 +1184,47 @@ jobs:
         run: |
           export GITHUB_REPOSITORY="${LENS_TARGET_REPOSITORY:?missing resolved target repository}"
           bash .ai-dev-pr-review/.github/scripts/collect_review_threads.sh
+
+      # Approval carry-over (AT-4820). Runs on every head that is reviewed,
+      # carry_over_from or not, because the ids it publishes are what the
+      # caller records on an approved head for a later one to compare. Last,
+      # so nothing above changes for it; a carried head only skips the
+      # reviewers, through the job's `skip` output. The ids are read from
+      # what this job actually used: the diff id extract_pr_diff.sh wrote,
+      # the prompt bytes 'Extract diff and context' copied, the lens-ignore
+      # the policy step applied, and the scripts checkout's commit, which
+      # stands in for the release because a reusable workflow cannot see its
+      # own SHA. A pinned checkout that predates the script carries nothing
+      # and publishes no ids: every head is reviewed in full, as before.
+      # ALLOW_AUTO_APPROVE is the aggregate's expression: a carried approval
+      # is only ever posted as a formal review.
+      - name: Decide approval carry-over
+        id: carry
+        if: steps.size-check.outputs.skip == 'false' && steps.policy.outputs.policy_skipped != 'true'
+        env:
+          CARRY_OVER_FROM: ${{ inputs.carry_over_from }}
+          REVIEWERS: ${{ steps.roster.outputs.reviewers }}
+          ALLOW_AUTO_APPROVE: ${{ inputs.allow_auto_approve == 'false' && 'false' || vars.ALLOW_AUTO_APPROVE || 'false' }}
+          # The aggregate's verdict policy, with its own expressions: a
+          # tightened threshold changes config_id, so nothing carries.
+          CRITICAL_THRESHOLD: ${{ vars.CRITICAL_THRESHOLD || '1' }}
+          DEPENDABOT_CRITICAL_THRESHOLD: ${{ vars.DEPENDABOT_CRITICAL_THRESHOLD || '2' }}
+          MAJOR_CONSENSUS_OVERLAP: ${{ vars.MAJOR_CONSENSUS_OVERLAP || '0.3' }}
+          DEPENDABOT_MAJOR_CONSENSUS_OVERLAP: ${{ vars.DEPENDABOT_MAJOR_CONSENSUS_OVERLAP || '0.5' }}
+          MAJOR_CONSENSUS_MIN: ${{ vars.MAJOR_CONSENSUS_MIN || '2' }}
+          JACCARD_THRESHOLD: ${{ vars.JACCARD_THRESHOLD || '0.6' }}
+        run: |
+          export DIFF_ID_FILE="${RUNNER_TEMP}/lens-diff-id"
+          export SYSTEM_PROMPT_FILE="${RUNNER_TEMP}/lens-prompt-code-review-system.md"
+          export CHECKLIST_FILE="${RUNNER_TEMP}/lens-prompt-code-review-checklist.md"
+          SCRIPT=".ai-dev-pr-review/.github/scripts/carry_over.py"
+          if [ ! -f "$SCRIPT" ]; then
+            echo "::notice::carry_over.py not in pinned checkout; no approval is carried over and no diff or configuration id is published (AT-4820)"
+            printf 'diff_id=\nconfig_id=\ncarried_from=\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Never fails prepare: an unknown id carries nothing over.
+          python3 "$SCRIPT" || echo "::warning::carry_over.py failed; reviewing this head in full (AT-4820)"
 
       - name: Upload review context
         if: steps.size-check.outputs.skip == 'false' && steps.policy.outputs.policy_skipped != 'true'
