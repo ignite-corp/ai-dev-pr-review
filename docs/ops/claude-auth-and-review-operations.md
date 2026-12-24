@@ -126,6 +126,75 @@ AT-3439 these follow the Codex rules (`codex_review_auth.py`):
   the same re-reads. A failed probe changes nothing, and a manual pin is not
   probed. `reviewer_quota_check.py` is the rule's home.
 
+## OAuth token 2 (AT-4839)
+
+A caller that passes the optional secret `CLAUDE_CODE_OAUTH_TOKEN_2` (token
+2) gets one more link in the chain: token 1, then token 2, then the API key.
+Tokens are named by number only, in logs and here. Token 2 helps only if it
+comes from a different subscription; two tokens of one subscription share
+its limit. A caller that does not pass it gets exactly the chain above:
+`test_claude_token_2_chain.py` walks the composite against v1.32.0's for
+every scenario with token 2 empty.
+
+- **In the run**: when token 1's attempt hits its usage limit
+  (`classify oauth`), the composite runs the same pinned action on token 2
+  alone. Token 2's attempt is classified by `classify oauth2`, which never
+  prints error text either. If token 2's attempt fails for any reason, the
+  API key attempt runs, as it would have with no token 2. All attempts
+  share the caller's one Claude step cap, so that holds in full only when
+  token 2 fails fast (a limit or an expired token); a slow failure of
+  another kind leaves the API retry less of the cap. The exclusion
+  code follows the last OAuth attempt: token 2 out of quota with no API
+  key is `included_quota_unavailable`; token 2 failing some other way is a
+  failure.
+- **For the next reviews**: a token 1 limit in a review that had token 2
+  writes only `CLAUDE_OAUTH_PRIMARY_UNTIL=<token 1's reset>`, by the same
+  earliest-reset-wins rule. While it is a future epoch, `Resolve Claude auth
+  path` starts reviews that have token 2 on token 2 (`start_on_token_2`),
+  skipping the failing token 1 attempt. A review that started on token 2
+  and fails goes to the API key, never back to token 1.
+- **Writing `CLAUDE_FORCE_API`**: with token 2, a review writes the pair
+  only when token 2's attempt hit its limit too, with
+  `CLAUDE_FORCE_API_UNTIL` the earlier of the two resets (token 1's from its
+  log, or from `CLAUDE_OAUTH_PRIMARY_UNTIL` when the review started on token
+  2). A review that started on token 2 and finds that value passed or gone
+  writes nothing. Either a `CLAUDE_FORCE_API` window is why it started on
+  token 2 (below), and that window is left as it is, or token 1 is due
+  again and the next review starts on it.
+  A caller that passes token 2 without token 1 is treated as having no
+  token 2. Everything else in the section above is unchanged.
+- **Reading `CLAUDE_FORCE_API`**: the org variables are shared, and a
+  caller without token 2 writes the window on token 1's limit alone. So
+  for a caller with token 2, a window with a future epoch
+  `CLAUDE_FORCE_API_UNTIL` means token 1 is out, not that every review goes
+  to the API key. `Resolve Claude auth path` resolves `force_api=false` and
+  `start_on_token_2=true`, and the API key still follows in the same run if
+  token 2 fails. With both tokens out, each such review costs one short
+  failing token 2 attempt. The manual pin (no `CLAUDE_FORCE_API_UNTIL`)
+  still sends it straight to the API key. An UNTIL that has passed or is
+  not an epoch counts as no window, as before, so
+  `CLAUDE_OAUTH_PRIMARY_UNTIL` alone decides. A caller without token 2
+  resolves exactly as before.
+- **Hourly check**: while the `CLAUDE_FORCE_API` window is open, the quota
+  check probes token 1 only. The window records token 1 as out, so only
+  token 1's probe restores it, and token 1 succeeding also deletes
+  `CLAUDE_OAUTH_PRIMARY_UNTIL` if it still holds the value the probe job
+  read; a value a review wrote after the probe is judged by its own epoch. A token 2 success or limit neither clears
+  nor moves the window. While only
+  `CLAUDE_OAUTH_PRIMARY_UNTIL` is open nothing is probed: reviews run on
+  token 2, which bills nothing, and a probe spends quota. A
+  `CLAUDE_OAUTH_PRIMARY_UNTIL` that has passed, is not an epoch, or is more
+  than 7 days ahead is deleted, after a re-read. The summary carries a
+  `Claude token 1` row for `CLAUDE_OAUTH_PRIMARY_UNTIL` when there is
+  something to report. Token 2 is probed only by `probe_all`, which adds a
+  `Claude token 2` row; that is how to check it is alive.
+- **Order of rollout**: a caller that passes a secret its pinned release
+  does not declare makes its own workflow invalid, so a caller passes token
+  2 only after it pins a release that declares it.
+- **Undo**: remove the caller's access to token 2 (or the one line passing
+  it). An empty token 2 is ignored, and a stale `CLAUDE_OAUTH_PRIMARY_UNTIL`
+  with it; the hourly check deletes it once it has passed.
+
 Which release carries each part: the review-start check is inline in
 `base-ai-review-single.yml` and the detection runs from the pinned scripts
 checkout, so both reach consumers with the release that carries them. The

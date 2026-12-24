@@ -206,11 +206,15 @@ class TestThePreCheckIsWiredBeforeTheAction:
 
     def test_the_composite_exposes_the_inner_steps_outcome(self) -> None:
         outputs = _composite()["outputs"]
-        # The API retry's outcome when it ran, else the first attempt's
-        # (AT-3714; test_claude_quota_chain.py evaluates the expression).
+        # The API retry's outcome when it ran, else token 2's retry's when
+        # it ran, else the first attempt's (AT-3714, AT-4839;
+        # test_claude_quota_chain.py and test_claude_token_2_chain.py
+        # evaluate the expression).
         assert outputs["inner_outcome"]["value"] == (
             "${{ steps.claude-review-api.outcome != 'skipped'"
             " && steps.claude-review-api.outcome"
+            " || steps.claude-review-oauth2.outcome != 'skipped'"
+            " && steps.claude-review-oauth2.outcome"
             f" || steps.{_INNER_STEP_ID}.outcome }}}}"
         )
 

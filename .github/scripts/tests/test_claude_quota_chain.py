@@ -21,7 +21,6 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 from typing import Any
 
@@ -30,6 +29,7 @@ import yaml
 
 import aggregate_reviews as aggregate
 import switch_claude_auth as sca
+from tests_support import evaluate
 
 ROOT = Path(__file__).resolve().parents[3]
 ACTION = ROOT / ".github/actions/claude-review/action.yml"
@@ -85,8 +85,16 @@ def test_the_api_list_is_empty_until_a_message_is_measured() -> None:
     assert sca.API_LIMIT_ERROR_PREFIXES == ()
 
 
-def test_an_oauth_usage_limit_is_a_limit() -> None:
-    assert sca.attempt_limited(limited_run(), "oauth") is True
+@pytest.mark.parametrize("attempt", ["oauth", "oauth2"])
+def test_an_oauth_usage_limit_is_a_limit(attempt: str) -> None:
+    assert sca.attempt_limited(limited_run(), attempt) is True
+
+
+def test_token_2s_attempt_is_classified_by_name(tmp_path: Path) -> None:
+    result, values = run_classify(tmp_path, "oauth2", limited_run())
+    assert result.returncode == 0, result.stderr
+    assert values == {"limited": "true"}
+    assert "Claude oauth2 attempt quota exhausted: yes" in result.stderr
 
 
 def test_the_same_limit_on_the_api_attempt_is_a_failure_with_the_empty_list() -> None:
@@ -165,11 +173,12 @@ def test_classify_answers_false_when_nothing_proves_a_limit(
     assert values == {"limited": "false"}
 
 
-def test_classify_never_prints_the_error_text(tmp_path: Path) -> None:
+@pytest.mark.parametrize("attempt", ["oauth", "oauth2"])
+def test_classify_never_prints_the_error_text(tmp_path: Path, attempt: str) -> None:
     secretish = "You've hit your limit \u00b7 org 1234-private-detail"
     text = limited_run().replace(LIMIT_TEXT.replace("\u00b7", "\\u00b7"), secretish)
     assert "private-detail" in text
-    result, values = run_classify(tmp_path, "oauth", text)
+    result, values = run_classify(tmp_path, attempt, text)
     # Still classified, so the text was read, and still not printed.
     assert values == {"limited": "true"}
     assert "private-detail" not in result.stdout + result.stderr
@@ -184,19 +193,6 @@ def action() -> dict[str, Any]:
 
 def composite_step(step_id: str) -> dict[str, Any]:
     return next(s for s in action()["runs"]["steps"] if s.get("id") == step_id)
-
-
-def evaluate(expression: str, values: dict[str, Any]) -> Any:
-    """The subset of the Actions expression language the steps use."""
-    expression = expression.strip().removeprefix("${{").removesuffix("}}")
-    expression = re.sub(
-        r"(?:steps|inputs)\.[A-Za-z0-9_.-]+",
-        lambda match: repr(values.get(match[0], "")),
-        expression,
-    )
-    expression = expression.replace("&&", " and ").replace("||", " or ")
-    expression = re.sub(r"!(?!=)", " not ", expression)
-    return eval(expression, {"__builtins__": {}}, {})
 
 
 AUTH_KEYS = ("anthropic_api_key", "claude_code_oauth_token")
@@ -227,6 +223,12 @@ def base_values(**overrides: Any) -> dict[str, Any]:
         "steps.claude-review-api.outcome": "skipped",
         "steps.claude-review-api.outputs.execution_file": "",
         "steps.api-limit.outputs.limited": "",
+        # Token 2 absent (AT-4839): its steps are skipped.
+        "inputs.claude_code_oauth_token_2": "",
+        "inputs.start_on_token_2": "false",
+        "steps.claude-review-oauth2.outcome": "skipped",
+        "steps.oauth2-limit.outcome": "skipped",
+        "steps.oauth2-limit.outputs.limited": "",
     }
     values.update(overrides)
     return values
@@ -453,9 +455,14 @@ def test_the_oauth_log_is_kept_for_the_auth_switch() -> None:
     steps = [s.get("id") for s in action()["runs"]["steps"]]
     assert steps.index("keep-oauth-log") < steps.index("claude-review-api")
     switch = single_step("Switch Claude auth on usage limit")
+    # Without token 2 the fallback is the last attempt's log, as before;
+    # test_claude_auth_expiry.py evaluates both cases (AT-4839).
     assert switch["env"]["EXEC_FILE"] == (
         "${{ steps.claude-review.outputs.oauth_execution_file"
-        " || steps.claude-review.outputs.execution_file }}"
+        " || (!(secrets.CLAUDE_CODE_OAUTH_TOKEN != ''"
+        " && secrets.CLAUDE_CODE_OAUTH_TOKEN_2 != ''"
+        " && steps.claude-auth.outputs.force_api != 'true')"
+        " && steps.claude-review.outputs.execution_file) || '' }}"
     )
 
 

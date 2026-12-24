@@ -15,6 +15,22 @@ inputs:
     description: Claude Code OAuth (subscription) token; preferred when set
     required: false
     default: ''
+  claude_code_oauth_token_2:
+    description: >-
+      Claude Code OAuth token 2 (AT-4839): tried after token 1 hits a usage
+      limit, and before the API key. Empty, the default, leaves every step
+      condition and output as it was without it.
+    required: false
+    default: ''
+  start_on_token_2:
+    description: >-
+      When 'true', the first attempt uses token 2 instead of token 1: the
+      caller sets it while CLAUDE_OAUTH_PRIMARY_UNTIL records token 1 as out
+      of quota. A first attempt on token 2 that fails goes to the API key,
+      never back to token 1. Ignored when token 2 is empty or force_api is
+      'true'.
+    required: false
+    default: 'false'
   force_api:
     description: >-
       When 'true', force the billed Anthropic API path by passing
@@ -58,22 +74,25 @@ inputs:
     description: Review prompt
     required: true
 outputs:
-  # The retry's results when it ran -- empty when it wrote none, never the
-  # first attempt's, which carries the OAuth limit -- else the first
-  # attempt's (AT-3714).
+  # The last attempt's results: the API retry's when it ran -- empty when
+  # it wrote none, never an earlier attempt's, which carries an OAuth
+  # limit -- else token 2's retry's when it ran, else the first attempt's
+  # (AT-3714, AT-4839). With token 2 empty its retry is always skipped and
+  # each expression reduces to its AT-3714 form.
   structured_output:
     description: Review JSON returned by Claude's structured output
-    value: ${{ steps.claude-review-api.outcome != 'skipped' && steps.claude-review-api.outputs.structured_output || (steps.claude-review-api.outcome == 'skipped' && steps.claude-review.outputs.structured_output) || '' }}
+    value: ${{ steps.claude-review-api.outcome != 'skipped' && steps.claude-review-api.outputs.structured_output || (steps.claude-review-api.outcome == 'skipped' && steps.claude-review-oauth2.outcome != 'skipped' && steps.claude-review-oauth2.outputs.structured_output) || (steps.claude-review-api.outcome == 'skipped' && steps.claude-review-oauth2.outcome == 'skipped' && steps.claude-review.outputs.structured_output) || '' }}
   execution_file:
     description: Path to the claude-code-action execution log
-    value: ${{ steps.claude-review-api.outcome != 'skipped' && steps.claude-review-api.outputs.execution_file || (steps.claude-review-api.outcome == 'skipped' && steps.claude-review.outputs.execution_file) || '' }}
+    value: ${{ steps.claude-review-api.outcome != 'skipped' && steps.claude-review-api.outputs.execution_file || (steps.claude-review-api.outcome == 'skipped' && steps.claude-review-oauth2.outcome != 'skipped' && steps.claude-review-oauth2.outputs.execution_file) || (steps.claude-review-api.outcome == 'skipped' && steps.claude-review-oauth2.outcome == 'skipped' && steps.claude-review.outputs.execution_file) || '' }}
   inner_outcome:
     description: >-
-      Outcome of the claude-code-action step itself -- the API retry's when
-      it ran (AT-3714). The step is continue-on-error, so the caller's own
+      Outcome of the claude-code-action step itself -- the last attempt's:
+      the API retry's when it ran (AT-3714), else token 2's retry's when it
+      ran (AT-4839). The step is continue-on-error, so the caller's own
       step outcome stays success when the action fails; this is the only
       place that failure is visible (AT-2276).
-    value: ${{ steps.claude-review-api.outcome != 'skipped' && steps.claude-review-api.outcome || steps.claude-review.outcome }}
+    value: ${{ steps.claude-review-api.outcome != 'skipped' && steps.claude-review-api.outcome || steps.claude-review-oauth2.outcome != 'skipped' && steps.claude-review-oauth2.outcome || steps.claude-review.outcome }}
   oauth_execution_file:
     description: >-
       A copy of the OAuth attempt's execution log, kept only when that
@@ -81,6 +100,14 @@ outputs:
       log, and the caller's auth switch scans this copy so the limit still
       reaches CLAUDE_FORCE_API for the next run (AT-3714).
     value: ${{ steps.keep-oauth-log.outputs.path }}
+  oauth_2_execution_file:
+    description: >-
+      A copy of token 2's attempt's execution log -- its retry's, or the
+      first attempt's when the review started on token 2 -- kept only when
+      that attempt hit a usage limit, for the same reason as
+      oauth_execution_file: the caller's auth switch writes
+      CLAUDE_FORCE_API only when token 2 is out too (AT-4839).
+    value: ${{ steps.keep-oauth2-log.outputs.path }}
   failure_code:
     description: >-
       included_quota_unavailable when the quota chain ended in exclusion --
@@ -208,8 +235,11 @@ runs:
         # (AT-1499), handing the review off to the billed API (AT-1606). Any
         # non-'true'/unset force_api leaves both lines at today's behavior
         # (feature-off invariant): OAuth when present, API only as the fallback.
-        anthropic_api_key: ${{ (inputs.claude_code_oauth_token == '' || inputs.force_api == 'true') && inputs.anthropic_api_key || '' }}
-        claude_code_oauth_token: ${{ inputs.force_api != 'true' && inputs.claude_code_oauth_token || '' }}
+        # start_on_token_2 (AT-4839) swaps token 2 in for token 1 here, and
+        # withholds the key as any OAuth first attempt does. With token 2
+        # empty both lines reduce to their AT-1606 form.
+        anthropic_api_key: ${{ (inputs.force_api == 'true' || (inputs.claude_code_oauth_token == '' && !(inputs.start_on_token_2 == 'true' && inputs.claude_code_oauth_token_2 != ''))) && inputs.anthropic_api_key || '' }}
+        claude_code_oauth_token: ${{ inputs.force_api != 'true' && (inputs.start_on_token_2 == 'true' && inputs.claude_code_oauth_token_2 || inputs.claude_code_oauth_token) || '' }}
         # The action refuses to run for a non-human actor unless the actor is
         # listed here (default ""), so a bot-triggered PR silently lost its
         # Claude reviewer: "Workflow initiated by non-human actor: dependabot
@@ -248,8 +278,9 @@ runs:
     # limit, CLAUDE_FORCE_API was set a second later, and the round still
     # ended 2/3. Classified by switch_claude_auth.py on the action's own
     # execution log -- structured signal plus SDK prefix, never model text.
+    # Token 1's attempt only: a first attempt on token 2 is oauth2-limit's.
     - id: oauth-limit
-      if: steps.claude-review.outcome == 'failure' && inputs.force_api != 'true' && inputs.claude_code_oauth_token != ''
+      if: steps.claude-review.outcome == 'failure' && inputs.force_api != 'true' && inputs.claude_code_oauth_token != '' && !(inputs.start_on_token_2 == 'true' && inputs.claude_code_oauth_token_2 != '')
       continue-on-error: true
       shell: bash
       env:
@@ -258,9 +289,10 @@ runs:
       run: python3 "$ACTION_PATH/../../scripts/switch_claude_auth.py" classify oauth
     # The retry writes the action's log to the same path, so the OAuth log
     # the caller's auth switch reads is copied out first. When a retry will
-    # run, the original is removed too: a retry that writes no log must not
-    # leave the OAuth log, with its limit signal, where its own would be.
-    # Without a retry it stays, for the caller's error net.
+    # run -- on the API key, or on token 2 (AT-4839) -- the original is
+    # removed too: a retry that writes no log must not leave the OAuth log,
+    # with its limit signal, where its own would be. Without a retry it
+    # stays, for the caller's error net.
     - id: keep-oauth-log
       if: steps.oauth-limit.outputs.limited == 'true'
       continue-on-error: true
@@ -268,6 +300,7 @@ runs:
       env:
         EXEC_FILE: ${{ steps.claude-review.outputs.execution_file }}
         API_KEY_PRESENT: ${{ inputs.anthropic_api_key != '' }}
+        TOKEN_2_PRESENT: ${{ inputs.claude_code_oauth_token_2 != '' }}
       run: |
         set -euo pipefail
         KEPT="${RUNNER_TEMP}/claude-oauth-execution.json"
@@ -279,6 +312,73 @@ runs:
           fi
         fi
         # Whether or not it could be kept: rm on a link removes the link.
+        if { [ "$API_KEY_PRESENT" = true ] || [ "${TOKEN_2_PRESENT:-}" = true ]; } && [ -n "$EXEC_FILE" ]; then
+          rm -f -- "$EXEC_FILE"
+        fi
+    # Token 2's retry (AT-4839): the action and arguments of claude-review,
+    # on token 2 alone -- test_claude_quota_chain.py holds the three calls
+    # equal. Token 1 is out, so the key is withheld here: the CLI would
+    # otherwise prefer it and bill the API while a subscription is left.
+    - id: claude-review-oauth2
+      if: steps.oauth-limit.outputs.limited == 'true' && inputs.claude_code_oauth_token_2 != ''
+      continue-on-error: true
+      uses: anthropics/claude-code-action@d535f5172dec02b204866b393d6b20b9b2aaf98d  # v1.0.266
+      env:
+        API_TIMEOUT_MS: ${{ inputs.api_timeout_ms }}
+        CLAUDE_STREAM_IDLE_TIMEOUT_MS: ${{ inputs.api_timeout_ms }}
+      with:
+        github_token: ${{ inputs.github_token }}
+        anthropic_api_key: ''
+        claude_code_oauth_token: ${{ inputs.claude_code_oauth_token_2 }}
+        allowed_bots: ${{ inputs.allowed_bots }}
+        settings: '{"disableAllHooks":true}'
+        claude_args: >-
+          --model ${{ inputs.model }} --tools Read,Glob,Grep
+          --allowedTools "${{ inputs.allowed_tools }}"
+          --setting-sources user --strict-mcp-config --mcp-config '{"mcpServers":{}}'
+          --disable-slash-commands --json-schema ${{ steps.review-schema.outputs.schema }}
+        prompt: ${{ inputs.prompt }}
+    # Token 2's attempt, whichever step made it: the retry above, or a
+    # first attempt the caller started on token 2. It runs only when that
+    # attempt failed, and its running is what sends the API retry below:
+    # with token 1 already out, the key is where the review would have
+    # gone without token 2. All attempts share the caller's one step cap,
+    # so this costs no review that passes today only when token 2 fails
+    # fast (a limit or an expired token); a slow failure of another kind
+    # uses up the cap the API retry would have had.
+    - id: oauth2-limit
+      if: inputs.claude_code_oauth_token_2 != '' && (steps.claude-review-oauth2.outcome == 'failure' || (steps.claude-review-oauth2.outcome == 'skipped' && steps.claude-review.outcome == 'failure' && inputs.force_api != 'true' && inputs.start_on_token_2 == 'true'))
+      continue-on-error: true
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        EXEC_FILE: ${{ steps.claude-review-oauth2.outcome != 'skipped' && steps.claude-review-oauth2.outputs.execution_file || (steps.claude-review-oauth2.outcome == 'skipped' && steps.claude-review.outputs.execution_file) || '' }}
+      # The path is published so keep-oauth2-log reads the same file.
+      run: |
+        set -euo pipefail
+        echo "exec_file=$EXEC_FILE" >> "$GITHUB_OUTPUT"
+        python3 "$ACTION_PATH/../../scripts/switch_claude_auth.py" classify oauth2
+    # keep-oauth-log's copy, for token 2's attempt. It runs whenever that
+    # attempt was classified, because the API retry follows token 2 failing
+    # for any reason: the log leaves the shared path before the retry, and
+    # is kept only when it hit a limit.
+    - id: keep-oauth2-log
+      if: steps.oauth2-limit.outcome != 'skipped'
+      continue-on-error: true
+      shell: bash
+      env:
+        EXEC_FILE: ${{ steps.oauth2-limit.outputs.exec_file }}
+        LIMITED: ${{ steps.oauth2-limit.outputs.limited }}
+        API_KEY_PRESENT: ${{ inputs.anthropic_api_key != '' }}
+      run: |
+        set -euo pipefail
+        KEPT="${RUNNER_TEMP}/claude-oauth2-execution.json"
+        rm -f -- "$KEPT"
+        if [ "${LIMITED:-}" = true ] && [ -n "$EXEC_FILE" ] && [ -f "$EXEC_FILE" ] && [ ! -L "$EXEC_FILE" ]; then
+          if cp -- "$EXEC_FILE" "$KEPT"; then
+            echo "path=$KEPT" >> "$GITHUB_OUTPUT"
+          fi
+        fi
         if [ "$API_KEY_PRESENT" = true ] && [ -n "$EXEC_FILE" ]; then
           rm -f -- "$EXEC_FILE"
         fi
@@ -288,8 +388,10 @@ runs:
     # blanked so the CLI cannot prefer the exhausted subscription. It runs
     # inside the caller's one Claude step cap; the measured OAuth limit
     # failure took 455 ms (#1237), so the retry keeps nearly all of it.
+    # After token 1's limit with no token 2, or after token 2's attempt
+    # failed (AT-4839, oauth2-limit above).
     - id: claude-review-api
-      if: steps.oauth-limit.outputs.limited == 'true' && inputs.anthropic_api_key != ''
+      if: inputs.anthropic_api_key != '' && ((steps.oauth-limit.outputs.limited == 'true' && inputs.claude_code_oauth_token_2 == '') || steps.oauth2-limit.outcome != 'skipped')
       continue-on-error: true
       uses: anthropics/claude-code-action@d535f5172dec02b204866b393d6b20b9b2aaf98d  # v1.0.266
       env:
@@ -313,7 +415,7 @@ runs:
     # exhaustion stays a failure (owner's decision of 2026-11-25 KST,
     # recorded on AT-3714).
     - id: api-limit
-      if: steps.claude-review-api.outcome == 'failure' || (steps.claude-review-api.outcome == 'skipped' && steps.claude-review.outcome == 'failure' && (inputs.force_api == 'true' || inputs.claude_code_oauth_token == ''))
+      if: steps.claude-review-api.outcome == 'failure' || (steps.claude-review-api.outcome == 'skipped' && steps.claude-review.outcome == 'failure' && (inputs.force_api == 'true' || (inputs.claude_code_oauth_token == '' && !(inputs.start_on_token_2 == 'true' && inputs.claude_code_oauth_token_2 != ''))))
       continue-on-error: true
       shell: bash
       env:
@@ -325,11 +427,14 @@ runs:
       run: python3 "$ACTION_PATH/../../scripts/switch_claude_auth.py" classify api
     # The chain ends in exclusion when the subscription ran out with no key
     # to retry on, or the key ran out too. Anything else stays a failure.
+    # The subscription's answer is the last OAuth attempt's: token 2's when
+    # it was tried (AT-4839), so a token 2 that reviewed clears token 1's
+    # limit and one that failed some other way is a failure.
     - id: failure-code
       if: always()
       shell: bash
       env:
-        OAUTH_LIMITED: ${{ steps.oauth-limit.outputs.limited }}
+        OAUTH_LIMITED: ${{ steps.oauth2-limit.outputs.limited || (steps.claude-review-oauth2.outcome == 'skipped' && steps.oauth-limit.outputs.limited) || '' }}
         API_LIMITED: ${{ steps.api-limit.outputs.limited }}
         API_KEY_PRESENT: ${{ inputs.anthropic_api_key != '' }}
       run: |

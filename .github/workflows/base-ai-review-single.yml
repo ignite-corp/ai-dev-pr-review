@@ -46,6 +46,10 @@ on:
         required: false
       CLAUDE_CODE_OAUTH_TOKEN:
         required: false
+      # Token 2 (AT-4839): the claude-review composite's
+      # claude_code_oauth_token_2. Not passed means today's chain exactly.
+      CLAUDE_CODE_OAUTH_TOKEN_2:
+        required: false
       AUTH_APP_PRIVATE_KEY:
         required: false
       REVIEWER_APP_PRIVATE_KEY:
@@ -603,14 +607,33 @@ jobs:
       # expired, as the restore deletes it. Inline here, not a pinned
       # script, so it applies with this YAML; vars is only readable in the
       # caller, as below.
+      #
+      # Token 2 (AT-4839): while CLAUDE_OAUTH_PRIMARY_UNTIL is a future epoch
+      # -- the same definition -- token 1 is out of quota, so a review that
+      # has token 2 and is not forced onto the API starts on token 2 and
+      # skips a failing token 1 attempt. Past, not an epoch, or no token 2:
+      # token 1, as before. Token 2 is tried only after token 1, so a caller
+      # without token 1 is treated as having no token 2.
+      #
+      # A CLAUDE_FORCE_API window (a future epoch UNTIL) also says token 1
+      # is out, and the org variables are shared: a caller without token 2
+      # writes it on token 1's limit alone. So a caller with token 2 starts
+      # on token 2 inside it rather than on the API key, and the key still
+      # follows in the same run if token 2 fails. With both tokens out that
+      # costs one short failing token 2 attempt per review. The manual pin
+      # (no UNTIL) still goes straight to the key; without token 2 nothing
+      # here changes.
       - name: Resolve Claude auth path
         if: inputs.reviewer == 'claude'
         id: claude-auth
         env:
           FORCE_API: ${{ vars.CLAUDE_FORCE_API == 'true' }}
           FORCE_API_UNTIL: ${{ vars.CLAUDE_FORCE_API_UNTIL }}
+          PRIMARY_UNTIL: ${{ vars.CLAUDE_OAUTH_PRIMARY_UNTIL }}
+          TOKEN_2_PRESENT: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' && secrets.CLAUDE_CODE_OAUTH_TOKEN_2 != '' }}
         run: |
           force=false
+          window=false
           if [ "$FORCE_API" = true ]; then
             force=true
             # Surrounding whitespace only, then 1-18 ASCII digits: the same
@@ -622,11 +645,30 @@ jobs:
               if [[ ! $until =~ ^[0-9]{1,18}$ ]] || [ "$until" -le "$(date +%s)" ]; then
                 force=false
                 echo "CLAUDE_FORCE_API_UNTIL has passed or is not an epoch; using OAuth"
+              else
+                window=true
+              fi
+            fi
+          fi
+          start2=false
+          if [ "$TOKEN_2_PRESENT" = true ]; then
+            if [ "$window" = true ]; then
+              force=false
+              start2=true
+            elif [ "$force" = false ]; then
+              primary=${PRIMARY_UNTIL#"${PRIMARY_UNTIL%%[![:space:]]*}"}
+              primary=${primary%"${primary##*[![:space:]]}"}
+              if [[ $primary =~ ^[0-9]{1,18}$ ]] && [ "$primary" -gt "$(date +%s)" ]; then
+                start2=true
               fi
             fi
           fi
           echo "Claude force_api: $force"
           echo "force_api=$force" >> "$GITHUB_OUTPUT"
+          if [ "$TOKEN_2_PRESENT" = true ] && [ "$force" = false ]; then
+            echo "Claude starts on OAuth token: $([ "$start2" = true ] && echo 2 || echo 1)"
+          fi
+          echo "start_on_token_2=$start2" >> "$GITHUB_OUTPUT"
 
       # continue-on-error here and on the gemini/codex reviewer steps
       # means a reviewer's own death does not fail the job at that step.
@@ -654,6 +696,8 @@ jobs:
           github_token: ${{ github.token }}
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          claude_code_oauth_token_2: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}
+          start_on_token_2: ${{ steps.claude-auth.outputs.start_on_token_2 == 'true' }}
           model: ${{ vars.CLAUDE_MODEL || 'claude-sonnet-4-6' }}
           # vars is only readable in the caller, not the composite; 'Resolve
           # Claude auth path' collapses it to 'true'/'false' so an
@@ -914,8 +958,19 @@ jobs:
         env:
           # The OAuth attempt's log when the composite retried on the API
           # key in the same run (AT-3714): the retry's own log no longer
-          # carries the limit the next run must be switched for.
-          EXEC_FILE: ${{ steps.claude-review.outputs.oauth_execution_file || steps.claude-review.outputs.execution_file }}
+          # carries the limit the next run must be switched for. With token
+          # 2 in play (TOKEN_2 below) only that kept copy is token 1's: the
+          # last attempt's log may be token 2's, whose limit would be read
+          # as token 1's (AT-4839).
+          EXEC_FILE: ${{ steps.claude-review.outputs.oauth_execution_file || (!(secrets.CLAUDE_CODE_OAUTH_TOKEN != '' && secrets.CLAUDE_CODE_OAUTH_TOKEN_2 != '' && steps.claude-auth.outputs.force_api != 'true') && steps.claude-review.outputs.execution_file) || '' }}
+          # Token 2 (AT-4839): a limit on token 1 then records only
+          # CLAUDE_OAUTH_PRIMARY_UNTIL, and CLAUDE_FORCE_API waits for token
+          # 2's attempt (its kept log) to hit one too. TOKEN_2 is false on
+          # the forced API path, which no token was tried on: the switch
+          # then reads EXEC_FILE as before.
+          EXEC_FILE_2: ${{ steps.claude-review.outputs.oauth_2_execution_file }}
+          TOKEN_2: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' && secrets.CLAUDE_CODE_OAUTH_TOKEN_2 != '' && steps.claude-auth.outputs.force_api != 'true' }}
+          STARTED_ON_TOKEN_2: ${{ steps.claude-auth.outputs.start_on_token_2 == 'true' }}
           GH_TOKEN: ${{ steps.auth_token_corp.outputs.token }}
         run: |
           SCRIPT="${RUNNER_TEMP}/ai-dev-pr-review/.github/scripts/switch_claude_auth.py"

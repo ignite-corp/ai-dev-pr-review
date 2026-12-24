@@ -595,7 +595,7 @@ def _secret_value(expression: str, supplied: dict[str, str]) -> str:
         ), expression
         return supplied.get("AUTH_APP_PRIVATE_KEY", "")
     match = re.fullmatch(
-        r"\$\{\{ (secrets\.[A-Z_]+(?: \|\| secrets\.[A-Z_]+)*) \}\}", expression
+        r"\$\{\{ (secrets\.[A-Z0-9_]+(?: \|\| secrets\.[A-Z0-9_]+)*) \}\}", expression
     )
     assert match, expression
     return next(

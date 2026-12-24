@@ -193,7 +193,8 @@ for the relay's credential.
   `pull_requests: write` on each, so it is the only one of the two that can act
   cross-org, and `organization_actions_variables: write`, which is what
   `switch_claude_auth.py` uses to set and delete the ignite-corp
-  `CLAUDE_FORCE_API` and `CLAUDE_FORCE_API_UNTIL` org vars.
+  `CLAUDE_FORCE_API`, `CLAUDE_FORCE_API_UNTIL` and
+  `CLAUDE_OAUTH_PRIMARY_UNTIL` (AT-4839) org vars.
 - Measured 2026-11-17 (`gh api apps/ignite-ai-review-approver`, and
   `gh api orgs/ignite-corp/installations` and
   `gh api orgs/ignite-pilot-org/installations` selecting app_id 4196135), the

@@ -16,7 +16,15 @@ Per reviewer:
   epoch inside the seven-day bound. FORCE with no UNTIL is an operator's
   manual pin and is left alone. Any other state goes to
   switch_claude_auth.restore_if_due unchanged, which restores a window
-  that has passed without probing.
+  that has passed without probing. With OAuth token 2 (AT-4839) the
+  window still records token 1 as out, so only token 1's probe restores
+  it: callers with token 2 start on token 2 inside it, and token 2 is
+  probed only under PROBE_ALL. Token 1 succeeding also deletes
+  CLAUDE_OAUTH_PRIMARY_UNTIL if it still holds the value the probe job
+  read (a record a review wrote after the probe is kept), which
+  is otherwise deleted once it has passed (switch_claude_auth.
+  restore_primary) and never probed on alone: reviews are on token 2
+  then, which bills nothing, and a probe would spend its quota.
 - Codex: probed only while UNTIL is a future epoch (the expiry is
   authoritative, as in codex_review_auth). Unlike Claude there is no upper
   bound and no manual pin: Codex state is only ever written by the review's
@@ -183,12 +191,17 @@ class Probed:
 
 @dataclass(frozen=True)
 class ProbeReport:
-    """What the probe job hands the restore job."""
+    """What the probe job hands the restore job. `claude_2` is OAuth token
+    2's probe (AT-4839), None when token 2 was not passed or not probed."""
 
     claude: Probed | None
     codex: Probed | None
     gemini: Row
     copilot: Row
+    claude_2: Probed | None = None
+    # CLAUDE_OAUTH_PRIMARY_UNTIL when token 1 was probed ("" for none, or
+    # not an epoch): only that record may be cleared on the probe.
+    claude_primary: str = ""
 
 
 def _int(value: object) -> int:
@@ -220,6 +233,9 @@ def check_claude(
     probe_all: bool,
     now: float,
 ) -> Row:
+    """Token 1's row and the CLAUDE_FORCE_API window. The window records
+    token 1 as out, so only token 1's probe restores it: callers with OAuth
+    token 2 already start on token 2 inside it (AT-4839)."""
     force, raw = sca.auth_state(corp_token)
     if probe_all:
         result = probe(raw)
@@ -643,10 +659,21 @@ def probe_phase(probes: Probes, env: Mapping[str, str], now: float) -> ProbeRepo
     probe_all = env.get("PROBE_ALL", "").lower() == "true"
 
     claude: Probed | None = None
+    claude_2: Probed | None = None
+    claude_primary = ""
     force, until = _var(env, "CLAUDE_FORCE_API"), _var(env, "CLAUDE_FORCE_API_UNTIL")
     if probe_all or sca.open_window(force, until, now):
+        primary = env.get("CLAUDE_OAUTH_PRIMARY_UNTIL", "")
+        claude_primary = primary if _UNTIL_RE.fullmatch(primary) else ""
         token = env.get("CLAUDE_CODE_OAUTH_TOKEN", "")
         claude = _probed(probes.claude(token, env.get("CLAUDE_MODEL", "")), until)
+        # Token 2 (AT-4839) only under probe_all, and only when it was
+        # passed: no restore reads its result, so outside a report run a
+        # probe would spend its quota for nothing.
+        token_2 = env.get("CLAUDE_CODE_OAUTH_TOKEN_2", "")
+        if token_2 and probe_all:
+            result_2 = probes.claude(token_2, env.get("CLAUDE_MODEL", ""))
+            claude_2 = _probed(result_2, until)
 
     codex: Probed | None = None
     codex_until = _var(env, "CODEX_FORCE_API_UNTIL")
@@ -668,7 +695,7 @@ def probe_phase(probes: Probes, env: Mapping[str, str], now: float) -> ProbeRepo
         copilot = probes.copilot(copilot_token, env.get("COPILOT_CLI_PATH", ""))
     else:
         copilot = Row("Copilot", "subscription", NOT_EVALUATED, "no_credential")
-    return ProbeReport(claude, codex, gemini, copilot)
+    return ProbeReport(claude, codex, gemini, copilot, claude_2, claude_primary)
 
 
 def _encode_probed(probed: Probed | None) -> dict[str, Any] | None:
@@ -699,6 +726,8 @@ def encode_report(report: ProbeReport) -> str:
             "codex": _encode_probed(report.codex),
             "gemini": _encode_row(report.gemini),
             "copilot": _encode_row(report.copilot),
+            "claude_2": _encode_probed(report.claude_2),
+            "claude_primary": report.claude_primary,
         },
         separators=(",", ":"),
     )
@@ -757,13 +786,20 @@ def decode_report(text: str) -> ProbeReport:
         "codex",
         "gemini",
         "copilot",
+        "claude_2",
+        "claude_primary",
     }:
         raise ValueError("probe results have the wrong shape")
+    claude_primary = _str_field(data, "claude_primary")
+    if claude_primary and not _UNTIL_RE.fullmatch(claude_primary):
+        raise ValueError("claude_primary is not an epoch")
     return ProbeReport(
         _decode_probed(data["claude"]),
         _decode_probed(data["codex"]),
         _decode_row(data["gemini"], "Gemini"),
         _decode_row(data["copilot"], "Copilot"),
+        _decode_probed(data["claude_2"]),
+        claude_primary,
     )
 
 
@@ -787,6 +823,52 @@ def recorded(
     return lookup
 
 
+def _claude_token_rows(
+    corp_token: str,
+    report: ProbeReport | None,
+    claude_row: Row | None,
+    *,
+    probe_all: bool,
+) -> list[Row]:
+    """The OAuth token 2 rows (AT-4839): token 2's probe, and
+    CLAUDE_OAUTH_PRIMARY_UNTIL's restore under "Claude token 1"."""
+    rows: list[Row] = []
+    probed_2 = report.claude_2 if report else None
+    if probed_2 is not None:
+        result_2 = probed_2.result
+        status_2 = PROBE_OK if result_2.ok else PROBE_FAILED
+        rows.append(
+            Row("Claude token 2", "-", status_2, result_2.code, result_2.detail)
+        )
+    if not corp_token or probe_all:
+        return rows
+    # Token 1 is usable again when its own probe restored the window.
+    # Only the record the probe job read may be cleared on its success.
+    confirmed = (
+        report.claude_primary
+        if claude_row is not None
+        and claude_row.status == RESTORED_PROBE
+        and report is not None
+        and report.claude is not None
+        and report.claude.result.ok
+        else None
+    )
+    try:
+        primary = sca.restore_primary(corp_token, confirmed=confirmed)
+    except sca.StateUnreadable:
+        rows.append(Row("Claude token 1", "-", NOT_EVALUATED, "control_plane"))
+        return rows
+    if primary != sca.RESTORE_ABSENT:
+        status_1 = {
+            sca.RESTORE_CONFIRMED: RESTORED_PROBE,
+            sca.RESTORE_DONE: RESTORED_DUE,
+            sca.RESTORE_STOPPED: RESTORE_STOPPED,
+            sca.RESTORE_NOT_DUE: NOT_DUE,
+        }[primary]
+        rows.append(Row("Claude token 1", "-", status_1))
+    return rows
+
+
 def restore_phase(
     report: ProbeReport | None,
     codex_store: codex_auth.Variables,
@@ -804,11 +886,15 @@ def restore_phase(
         # Best effort, as the Claude restore always is: the row says the state
         # was unreadable, and the run goes on.
         try:
-            rows.append(check_claude(corp_token, claude, probe_all=probe_all, now=now))
+            row = check_claude(corp_token, claude, probe_all=probe_all, now=now)
+            rows.append(row)
         except sca.StateUnreadable:
+            row = None
             rows.append(Row("Claude", "-", NOT_EVALUATED, "control_plane"))
     else:
+        row = None
         rows.append(Row("Claude", "-", NOT_EVALUATED, "no_control_plane_token"))
+    rows.extend(_claude_token_rows(corp_token, report, row, probe_all=probe_all))
 
     codex = recorded(report.codex if report else None, probe_all=probe_all)
     try:

@@ -26,6 +26,10 @@ def test_claude_tools_and_configuration_sources_are_restricted() -> None:
         == "${{ steps.claude-review-api.outcome != 'skipped'"
         " && steps.claude-review-api.outputs.structured_output"
         " || (steps.claude-review-api.outcome == 'skipped'"
+        " && steps.claude-review-oauth2.outcome != 'skipped'"
+        " && steps.claude-review-oauth2.outputs.structured_output)"
+        " || (steps.claude-review-api.outcome == 'skipped'"
+        " && steps.claude-review-oauth2.outcome == 'skipped'"
         " && steps.claude-review.outputs.structured_output) || '' }}"
     )
 

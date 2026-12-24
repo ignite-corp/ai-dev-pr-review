@@ -964,3 +964,352 @@ def test_prefix_list_is_pinned_to_the_action_the_composite_runs():
     assert set(pins) == {sca._PREFIXES_ACTION_SHA}
     doc = json.loads(_PREFIX_FIXTURE.read_text(encoding="ascii"))
     assert doc["action_sha"] == sca._PREFIXES_ACTION_SHA
+
+
+# --- OAuth token 2 (AT-4839) -------------------------------------------------
+
+_PRIMARY_PATH = "/orgs/ignite-corp/actions/variables/CLAUDE_OAUTH_PRIMARY_UNTIL"
+_RESET_1 = 1_800_003_600
+_RESET_2 = 1_800_001_800
+
+
+def _limit_log(reset: int) -> str:
+    return _exec(
+        _init_msg(),
+        _rate_limit_event("rejected", resetsAt=reset),
+        _assistant_msg(_LIMIT_TEXT, error="rate_limit"),
+        _result_msg(_LIMIT_TEXT, api_error_status=429),
+    )
+
+
+def _writes(api: FakeApi) -> dict[str, str]:
+    return {
+        b["name"]: b["value"] for m, _, b in api.calls if m in ("PATCH", "POST") and b
+    }
+
+
+def _run_token_2(
+    monkeypatch,
+    tmp_path,
+    api: FakeApi,
+    *,
+    log_1: str | None = None,
+    log_2: str | None = None,
+    token_2: str = "true",
+    started_on_2: str = "false",
+) -> None:
+    for name, text in (("EXEC_FILE", log_1), ("EXEC_FILE_2", log_2)):
+        if text is None:
+            monkeypatch.delenv(name, raising=False)
+            continue
+        path = tmp_path / f"{name}.json"
+        path.write_text(text)
+        monkeypatch.setenv(name, str(path))
+    monkeypatch.setenv("TOKEN_2", token_2)
+    monkeypatch.setenv("STARTED_ON_TOKEN_2", started_on_2)
+    monkeypatch.setattr(sca.time, "time", lambda: _NOW)
+    monkeypatch.setattr(sca.urllib.request, "urlopen", api)
+    sca.detect_and_switch("corp-token")
+
+
+def _absent() -> FakeApi:
+    return FakeApi({f"GET {_UNTIL_PATH}": 404, f"GET {_PRIMARY_PATH}": 404})
+
+
+@pytest.mark.parametrize("token_2", ["false", "", "True"])
+def test_without_token_2_a_limit_writes_only_the_force_pair(
+    monkeypatch, tmp_path, token_2
+):
+    api = _absent()
+    _run_token_2(
+        monkeypatch,
+        tmp_path,
+        api,
+        log_1=_limit_log(_RESET_1),
+        log_2=_limit_log(_RESET_2),  # ignored without token 2
+        token_2=token_2,
+        started_on_2="true",  # ignored without token 2
+    )
+    assert _writes(api) == {
+        "CLAUDE_FORCE_API_UNTIL": str(_RESET_1),
+        "CLAUDE_FORCE_API": "true",
+    }
+    assert not any(p == _PRIMARY_PATH for _, p, _ in api.calls)
+
+
+def test_token_1_limited_and_token_2_reviewed_writes_only_the_primary_until(
+    monkeypatch, tmp_path
+):
+    api = _absent()
+    _run_token_2(monkeypatch, tmp_path, api, log_1=_limit_log(_RESET_1))
+    assert _writes(api) == {"CLAUDE_OAUTH_PRIMARY_UNTIL": str(_RESET_1)}
+
+
+def test_both_tokens_limited_force_the_api_until_the_earlier_reset(
+    monkeypatch, tmp_path
+):
+    api = _absent()
+    _run_token_2(
+        monkeypatch,
+        tmp_path,
+        api,
+        log_1=_limit_log(_RESET_1),
+        log_2=_limit_log(_RESET_2),
+    )
+    assert _writes(api) == {
+        "CLAUDE_OAUTH_PRIMARY_UNTIL": str(_RESET_1),
+        "CLAUDE_FORCE_API_UNTIL": str(_RESET_2),
+        "CLAUDE_FORCE_API": "true",
+    }
+
+
+def test_both_limited_with_token_1_resetting_first_uses_token_1s_reset(
+    monkeypatch, tmp_path
+):
+    api = _absent()
+    _run_token_2(
+        monkeypatch,
+        tmp_path,
+        api,
+        log_1=_limit_log(_RESET_2),
+        log_2=_limit_log(_RESET_1),
+    )
+    assert _writes(api)["CLAUDE_FORCE_API_UNTIL"] == str(_RESET_2)
+
+
+def test_a_review_started_on_token_2_reads_token_1s_reset_from_the_variable(
+    monkeypatch, tmp_path
+):
+    stored = str(int(_NOW) + 600)
+    api = FakeApi(
+        {
+            f"GET {_UNTIL_PATH}": 404,
+            f"GET {_PRIMARY_PATH}": FakeResponse(200, {"value": stored}),
+        }
+    )
+    _run_token_2(
+        monkeypatch,
+        tmp_path,
+        api,
+        log_1=_limit_log(_RESET_1),  # never token 1's: not scanned
+        log_2=_limit_log(_RESET_2),
+        started_on_2="true",
+    )
+    assert _writes(api) == {
+        "CLAUDE_FORCE_API_UNTIL": stored,
+        "CLAUDE_FORCE_API": "true",
+    }
+
+
+@pytest.mark.parametrize("stored", ["past", "absent"])
+def test_a_start_on_token_2_does_not_force_the_api_once_token_1_is_due(
+    monkeypatch, tmp_path, stored
+):
+    # Token 1's record passed during the review, or the hourly check already
+    # removed it: the next review can start on token 1, so token 2's limit
+    # must not put the fleet on the billed API (AT-4839 review, round 2).
+    primary = (
+        FakeResponse(200, {"value": str(int(_NOW) - 1)}) if stored == "past" else 404
+    )
+    api = FakeApi({f"GET {_UNTIL_PATH}": 404, f"GET {_PRIMARY_PATH}": primary})
+    _run_token_2(
+        monkeypatch,
+        tmp_path,
+        api,
+        log_2=_limit_log(_RESET_2),
+        started_on_2="true",
+    )
+    assert _writes(api) == {}
+
+
+@pytest.mark.parametrize("status", [403, 500])
+def test_a_start_on_token_2_with_an_unreadable_token_1_record_does_not_say_due(
+    monkeypatch, tmp_path, capsys, status
+):
+    # A failed read is not an absent record (AT-4839 review, round 4).
+    api = FakeApi({f"GET {_UNTIL_PATH}": 404, f"GET {_PRIMARY_PATH}": status})
+    _run_token_2(
+        monkeypatch,
+        tmp_path,
+        api,
+        log_2=_limit_log(_RESET_2),
+        started_on_2="true",
+    )
+    assert _writes(api) == {}
+    err = capsys.readouterr().err
+    assert "due again" not in err
+    assert "could not be read" in err
+
+
+def _window(until: str, primary: Any = 404) -> FakeApi:
+    return FakeApi(
+        {
+            f"GET {_FORCE_PATH}": FakeResponse(200, {"value": "true"}),
+            f"GET {_UNTIL_PATH}": FakeResponse(200, {"value": until}),
+            f"GET {_PRIMARY_PATH}": primary,
+        }
+    )
+
+
+@pytest.mark.parametrize("token_2_limited", [False, True])
+def test_a_start_on_token_2_under_a_window_writes_nothing_without_a_record(
+    monkeypatch, tmp_path, capsys, token_2_limited
+):
+    # A caller without token 2 wrote the window; this review started on
+    # token 2 because of it (AT-4839 review, round 4). Token 2 succeeding
+    # or hitting its limit neither clears nor moves the window.
+    api = _window(str(int(_NOW) + 600))
+    _run_token_2(
+        monkeypatch,
+        tmp_path,
+        api,
+        log_2=_limit_log(_RESET_2) if token_2_limited else None,
+        started_on_2="true",
+    )
+    assert _writes(api) == {}
+    assert not any(m == "DELETE" for m, _, _ in api.calls)
+    if token_2_limited:
+        err = capsys.readouterr().err
+        assert "due again" not in err
+        assert "window" in err
+
+
+def test_a_token_2_limit_under_a_window_never_extends_it(monkeypatch, tmp_path):
+    # Token 1's record and the window both end before token 2's reset: the
+    # min() rule keeps the window where it is.
+    until = str(int(_NOW) + 600)
+    api = _window(until, FakeResponse(200, {"value": until}))
+    _run_token_2(
+        monkeypatch, tmp_path, api, log_2=_limit_log(_RESET_2), started_on_2="true"
+    )
+    assert "CLAUDE_FORCE_API_UNTIL" not in _writes(api)
+    assert not any(m == "DELETE" for m, _, _ in api.calls)
+
+
+def test_a_review_started_on_token_2_that_reviewed_writes_nothing(
+    monkeypatch, tmp_path
+):
+    api = _absent()
+    _run_token_2(
+        monkeypatch, tmp_path, api, log_1=_limit_log(_RESET_1), started_on_2="true"
+    )
+    assert _writes(api) == {}
+
+
+def test_the_primary_until_keeps_an_earlier_value(monkeypatch, tmp_path):
+    earlier = str(int(_NOW) + 600)
+    api = FakeApi(
+        {
+            f"GET {_UNTIL_PATH}": 404,
+            f"GET {_PRIMARY_PATH}": FakeResponse(200, {"value": earlier}),
+        }
+    )
+    _run_token_2(monkeypatch, tmp_path, api, log_1=_limit_log(_RESET_1))
+    assert _writes(api) == {}
+
+
+def test_token_2_logs_name_tokens_by_number_only(monkeypatch, tmp_path, capsys):
+    secretish = _LIMIT_TEXT + " acct-private-detail"
+    log = _limit_log(_RESET_2).replace(
+        json.dumps(_LIMIT_TEXT)[1:-1], json.dumps(secretish)[1:-1]
+    )
+    assert "private-detail" in log
+    api = _absent()
+    _run_token_2(monkeypatch, tmp_path, api, log_1=_limit_log(_RESET_1), log_2=log)
+    out = capsys.readouterr()
+    assert "private-detail" not in out.out + out.err
+    assert "token 2" in out.err
+
+
+# --- restore_primary ---
+
+
+def _run_restore_primary(monkeypatch, api: FakeApi, **kwargs: Any) -> str:
+    api.responses.setdefault(f"DELETE {_PRIMARY_PATH}", FakeResponse(204))
+    monkeypatch.setattr(sca.time, "time", lambda: _NOW)
+    monkeypatch.setattr(sca.urllib.request, "urlopen", api)
+    return sca.restore_primary("corp-token", **kwargs)
+
+
+@pytest.mark.parametrize("status", [403, 500])
+def test_restore_primary_does_not_read_a_failed_read_as_absent(monkeypatch, status):
+    api = FakeApi({f"GET {_PRIMARY_PATH}": status})
+    with pytest.raises(sca.StateUnreadable):
+        _run_restore_primary(monkeypatch, api)
+    assert all(m == "GET" for m, _, _ in api.calls)
+
+
+def test_restore_primary_absent_is_noop(monkeypatch):
+    api = FakeApi({f"GET {_PRIMARY_PATH}": 404})
+    assert _run_restore_primary(monkeypatch, api) == sca.RESTORE_ABSENT
+    assert all(m == "GET" for m, _, _ in api.calls)
+
+
+def test_restore_primary_not_due_keeps_it(monkeypatch):
+    future = str(int(_NOW) + 600)
+    api = FakeApi({f"GET {_PRIMARY_PATH}": FakeResponse(200, {"value": future})})
+    assert _run_restore_primary(monkeypatch, api) == sca.RESTORE_NOT_DUE
+    assert all(m == "GET" for m, _, _ in api.calls)
+
+
+@pytest.mark.parametrize(
+    "value", [str(int(_NOW) - 1), "not-an-epoch", str(int(_NOW) + 8 * 86400)]
+)
+def test_restore_primary_deletes_a_passed_or_invalid_value(monkeypatch, value):
+    api = FakeApi({f"GET {_PRIMARY_PATH}": FakeResponse(200, {"value": value})})
+    assert _run_restore_primary(monkeypatch, api) == sca.RESTORE_DONE
+    assert ("DELETE", _PRIMARY_PATH, None) in api.calls
+
+
+def test_restore_primary_reports_a_later_record_deleted_as_due(monkeypatch):
+    # The probe saw no record; a review then wrote one that has already
+    # passed. It is deleted because it is due, not because of the probe
+    # (AT-4839 review, round 6).
+    api = FakeApi({f"GET {_PRIMARY_PATH}": FakeResponse(200, {"value": "111"})})
+    assert _run_restore_primary(monkeypatch, api, confirmed="") == sca.RESTORE_DONE
+    assert ("DELETE", _PRIMARY_PATH, None) in api.calls
+
+
+def test_restore_primary_warns_when_it_deletes_a_far_value(monkeypatch, capsys):
+    far = int(_NOW) + 8 * 86400
+    api = FakeApi({f"GET {_PRIMARY_PATH}": FakeResponse(200, {"value": str(far)})})
+    assert _run_restore_primary(monkeypatch, api) == sca.RESTORE_DONE
+    assert (
+        f"::warning::CLAUDE_OAUTH_PRIMARY_UNTIL={far} is more than 7 days ahead"
+        in capsys.readouterr().out
+    )
+
+
+def test_restore_primary_on_a_token_1_probe_deletes_a_future_value(monkeypatch):
+    future = str(int(_NOW) + 600)
+    api = FakeApi({f"GET {_PRIMARY_PATH}": FakeResponse(200, {"value": future})})
+    assert _run_restore_primary(monkeypatch, api, confirmed=future) == (
+        sca.RESTORE_CONFIRMED
+    )
+    assert ("DELETE", _PRIMARY_PATH, None) in api.calls
+
+
+@pytest.mark.parametrize("confirmed", ["", str(int(_NOW) + 60)])
+def test_restore_primary_keeps_a_record_written_after_the_probe(monkeypatch, confirmed):
+    # The probe ran while the record was absent or held another value: a
+    # review wrote this one after it, so the probe says nothing about it
+    # (AT-4839 review, round 5).
+    newer = str(int(_NOW) + 600)
+    api = FakeApi({f"GET {_PRIMARY_PATH}": FakeResponse(200, {"value": newer})})
+    assert _run_restore_primary(monkeypatch, api, confirmed=confirmed) == (
+        sca.RESTORE_NOT_DUE
+    )
+    assert all(m == "GET" for m, _, _ in api.calls)
+
+
+def test_restore_primary_keeps_a_value_renewed_since_the_read(monkeypatch):
+    api = FakeApi(
+        {
+            f"GET {_PRIMARY_PATH}": [
+                FakeResponse(200, {"value": "111"}),
+                FakeResponse(200, {"value": str(int(_NOW) + 600)}),
+            ]
+        }
+    )
+    assert _run_restore_primary(monkeypatch, api) == sca.RESTORE_STOPPED
+    assert not any(m == "DELETE" for m, _, _ in api.calls)

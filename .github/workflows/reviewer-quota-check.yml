@@ -25,12 +25,17 @@ on:
     inputs:
       probe_all:
         description: >-
-          Report only: probe Claude and Codex whatever their state, and
-          restore or write nothing.
+          Report only: probe Claude (both OAuth tokens, when token 2 is
+          passed) and Codex whatever their state, and restore or write
+          nothing.
         type: boolean
         default: false
     secrets:
       CLAUDE_CODE_OAUTH_TOKEN:
+        required: false
+      # OAuth token 2 (AT-4839): probed only by probe_all (a report run); no
+      # restore reads its result. Not passed: no token 2 row.
+      CLAUDE_CODE_OAUTH_TOKEN_2:
         required: false
       CODEX_ACCESS_TOKEN:
         required: false
@@ -123,8 +128,10 @@ jobs:
           PROBE_ALL: ${{ inputs.probe_all }}
           CLAUDE_FORCE_API: ${{ vars.CLAUDE_FORCE_API }}
           CLAUDE_FORCE_API_UNTIL: ${{ vars.CLAUDE_FORCE_API_UNTIL }}
+          CLAUDE_OAUTH_PRIMARY_UNTIL: ${{ vars.CLAUDE_OAUTH_PRIMARY_UNTIL }}
           CODEX_FORCE_API_UNTIL: ${{ vars.CODEX_FORCE_API_UNTIL }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          CLAUDE_CODE_OAUTH_TOKEN_2: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}
           CODEX_ACCESS_TOKEN: ${{ secrets.CODEX_ACCESS_TOKEN }}
           GOOGLE_AI_API_KEY: ${{ secrets.GOOGLE_AI_API_KEY }}
           COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}

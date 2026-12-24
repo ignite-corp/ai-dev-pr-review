@@ -19,8 +19,12 @@ empty-secret toggle):
   this epoch has passed, without waiting for the restore (AT-3439).
   CLAUDE_FORCE_API=true with no UNTIL still forces the API path: that is an
   operator's manual pin.
+- CLAUDE_OAUTH_PRIMARY_UNTIL (AT-4839): token 1's reset epoch, written
+  instead of the pair when the review also had OAuth token 2; reviews with
+  token 2 start on it until then. The pair then means that neither token is
+  usable (detect_and_switch says when it is written).
 
-Two CLI modes and one library function:
+Two CLI modes and two library functions:
 
 - classify <oauth|api> (AT-3714): read the execution file of one attempt
   (env EXEC_FILE) and write limited=true|false to GITHUB_OUTPUT. It calls
@@ -39,6 +43,9 @@ Two CLI modes and one library function:
   min(existing, new), so a window never outlives the earliest reset seen;
   an expired one or one that is not an epoch is replaced (AT-3439). Every outcome is
   logged, including no file and no match.
+- restore_primary (a function, AT-4839): delete CLAUDE_OAUTH_PRIMARY_UNTIL
+  once it has passed, or once token 1's probe succeeded while it held the
+  value the probe job read, after a re-read.
 - restore_if_due (a function; reviewer_quota_check.py calls it hourly,
   AT-3851): if CLAUDE_FORCE_API_UNTIL exists and has passed, delete both
   CLAUDE_FORCE_API and CLAUDE_FORCE_API_UNTIL (delete = revert to the
@@ -57,7 +64,7 @@ must never fail the review job. Set DRY_RUN=true to log intended writes
 without calling the API.
 
 Usage: python3 switch_claude_auth.py detect-and-switch
-       python3 switch_claude_auth.py classify <oauth|api>
+       python3 switch_claude_auth.py classify <oauth|oauth2|api>
 """
 
 from __future__ import annotations
@@ -78,6 +85,7 @@ _CORP_ORG = "ignite-corp"
 _SESSION_RESET_FALLBACK_SEC = 5 * 3600
 _FORCE_API_VAR = "CLAUDE_FORCE_API"
 _UNTIL_VAR = "CLAUDE_FORCE_API_UNTIL"
+_PRIMARY_UNTIL_VAR = "CLAUDE_OAUTH_PRIMARY_UNTIL"
 
 # Legacy non-interactive CLI limit signature (anthropics/claude-code#9046).
 # Not among the SDK 0.3.316 USAGE_LIMIT_ERROR_PREFIXES, and not seen in any
@@ -117,7 +125,8 @@ USAGE_LIMIT_ERROR_PREFIXES: tuple[str, ...] = (
 # only measured messages are listed, so an API attempt that fails stays a
 # failure. A text added here also needs the structured signal below.
 API_LIMIT_ERROR_PREFIXES: tuple[str, ...] = ()
-_ATTEMPTS = ("oauth", "api")
+# oauth2 is token 2's attempt (AT-4839): the same subscription prefixes.
+_ATTEMPTS = ("oauth", "oauth2", "api")
 _PREFIXES_SDK_VERSION = "0.3.316"
 _PREFIXES_ACTION_SHA = "d535f5172dec02b204866b393d6b20b9b2aaf98d"
 
@@ -383,7 +392,7 @@ def attempt_limited(text: str, attempt: str) -> bool:
         return False
     structured, error_texts, _ = _limit_signals([m for m in messages if _is_dict(m)])
     prefixes = (
-        USAGE_LIMIT_ERROR_PREFIXES if attempt == "oauth" else API_LIMIT_ERROR_PREFIXES
+        API_LIMIT_ERROR_PREFIXES if attempt == "api" else USAGE_LIMIT_ERROR_PREFIXES
     )
     return structured and any(_usage_prefix(t, prefixes) for t in error_texts)
 
@@ -485,14 +494,14 @@ def _epoch(value: str | None) -> int | None:
     return int(stripped) if _EPOCH_RE.fullmatch(stripped) else None
 
 
-def _warn_far_until(existing: int, now: float) -> None:
+def _warn_far_until(existing: int, now: float, name: str = _UNTIL_VAR) -> None:
     """Name an UNTIL that no reset time explains (AT-3408). Under
     min(existing, new) a detected reset replaces it (AT-3439). The parsed
     integer is printed, not the raw value: a line break in the raw value
     would reach the workflow-command stream."""
     if existing - now > _MAX_LIMIT_WINDOW_SEC:
         print(
-            f"::warning::{_UNTIL_VAR}={existing} is more than 7 days ahead, "
+            f"::warning::{name}={existing} is more than 7 days ahead, "
             "further than any Claude limit window, so it was not set from a "
             "reset time; replaced by the detected reset"
         )
@@ -556,39 +565,49 @@ def is_usage_limit_text(text: str) -> bool:
     return _usage_prefix(text) is not None
 
 
-def detect_and_switch(corp_token: str) -> None:
-    exec_file = os.environ.get("EXEC_FILE", "")
+def _scan(env_name: str, label: str, now: float) -> int | None:
+    """The reset epoch of a usage limit in the execution file named by env
+    `env_name`, or None. Logs only _Detection.detail (PUBLIC log)."""
+    exec_file = os.environ.get(env_name, "")
     if not exec_file or not os.path.isfile(exec_file):
-        _log("Claude auth switch: no execution file, nothing to scan")
-        return
+        _log(f"{label}: no execution file, nothing to scan")
+        return None
     try:
         with open(exec_file, encoding="utf-8") as f:
             text = f.read()
     except (OSError, UnicodeDecodeError) as e:
-        _log(f"Claude auth switch: cannot read execution file: {type(e).__name__}")
-        return
-
-    now = time.time()
+        _log(f"{label}: cannot read execution file: {type(e).__name__}")
+        return None
     detection = _detect_limit(text, now)
-    _log(f"Claude auth switch: {detection.detail}")
-    epoch = detection.epoch
-    if epoch is None:
-        return
+    _log(f"{label}: {detection.detail}")
+    if detection.epoch is not None:
+        _log(f"Usage-limit signature detected, reset epoch {detection.epoch}")
+    return detection.epoch
 
-    _log(f"Usage-limit signature detected, reset epoch {epoch}")
 
-    # min(existing, new), as codex_review_auth.persist does (AT-3439): an
-    # earlier epoch is never pushed out by a later limit event, and a later
-    # one -- a hand-set far value included -- gives way to the detected
-    # reset. An expired value, or one that is not an epoch, is replaced.
-    existing = _epoch(_get_org_var(corp_token, _UNTIL_VAR))
+def _write_until(corp_token: str, name: str, epoch: int, now: float) -> int | None:
+    """Store min(existing, epoch) in `name` and return what it now holds,
+    or None when the write failed.
+
+    min(existing, new), as codex_review_auth.persist does (AT-3439): an
+    earlier epoch is never pushed out by a later limit event, and a later
+    one -- a hand-set far value included -- gives way to the detected
+    reset. An expired value, or one that is not an epoch, is replaced.
+    """
+    existing = _epoch(_get_org_var(corp_token, name))
     until = epoch
     if existing is not None and existing > now:
-        _warn_far_until(existing, now)
+        _warn_far_until(existing, now, name)
         until = min(existing, epoch)
     if until == existing:
-        _log(f"{_UNTIL_VAR} already set to an earlier epoch, keeping it")
-    elif not _set_org_var(corp_token, _UNTIL_VAR, str(until)):
+        _log(f"{name} already set to an earlier epoch, keeping it")
+        return until
+    return until if _set_org_var(corp_token, name, str(until)) else None
+
+
+def _force_api(corp_token: str, epoch: int, now: float) -> None:
+    until = _write_until(corp_token, _UNTIL_VAR, epoch, now)
+    if until is None:
         # FORCE without UNTIL is an operator's manual pin, which neither the
         # review nor the restore expires; a failed write must not become one.
         print(
@@ -604,11 +623,91 @@ def detect_and_switch(corp_token: str) -> None:
     )
 
 
+def detect_and_switch(corp_token: str) -> None:
+    """Persist the limits this review met for the reviews after it.
+
+    Without token 2 (env TOKEN_2 not 'true'), exactly the AT-1606 switch:
+    a limit in EXEC_FILE sets the CLAUDE_FORCE_API pair. With token 2
+    (AT-4839), a limit on token 1 sets CLAUDE_OAUTH_PRIMARY_UNTIL alone, so
+    reviews start on token 2, and the pair is set only when token 2's
+    attempt (EXEC_FILE_2) hit a limit too, until the earlier of the two
+    resets: the API is billed only while neither token is usable. A review
+    that started on token 2 (STARTED_ON_TOKEN_2) never tried token 1, whose
+    reset is then the stored CLAUDE_OAUTH_PRIMARY_UNTIL. Without one, a
+    CLAUDE_FORCE_API window is why it started on token 2 (a caller without
+    token 2 wrote it), and that window is left as it is; with neither,
+    token 1 is due again. Either way nothing is written.
+    """
+    now = time.time()
+    token_2 = os.environ.get("TOKEN_2", "") == "true"
+    if not token_2:
+        epoch = _scan("EXEC_FILE", "Claude auth switch", now)
+        if epoch is not None:
+            _force_api(corp_token, epoch, now)
+        return
+
+    token_1_reset: int | None
+    if os.environ.get("STARTED_ON_TOKEN_2", "") == "true":
+        try:
+            stored = _epoch(_read_state_var(corp_token, _PRIMARY_UNTIL_VAR))
+            window = stored is None or stored <= now
+            if window:
+                force, until = auth_state(corp_token)
+                window = until is not None and forces_api(force, until, now)
+        except StateUnreadable:
+            # Not known to be due: the next reviews still start on token 2,
+            # and fall through to the API key in the same run.
+            _log(
+                "Claude token 1's reset could not be read; token 2's limit "
+                "is not recorded"
+            )
+            return
+        if window:
+            # A caller without token 2 recorded token 1 as out in the
+            # CLAUDE_FORCE_API window, which is why this review started on
+            # token 2; that window is left exactly as it is.
+            _log(
+                "Claude token 1 is out under the CLAUDE_FORCE_API window; "
+                "token 2's limit is not recorded"
+            )
+            return
+        if stored is None or stored <= now:
+            # Token 1's record passed, or was removed, while this review ran:
+            # the next review starts on token 1, so token 2's limit alone
+            # must not bill the API.
+            _log("Claude token 1 is due again; token 2's limit is not recorded")
+            return
+        token_1_reset = stored
+    else:
+        epoch = _scan("EXEC_FILE", "Claude token 1 auth switch", now)
+        if epoch is None:
+            return
+        token_1_reset = _write_until(corp_token, _PRIMARY_UNTIL_VAR, epoch, now)
+        if token_1_reset is None:
+            print(
+                f"::warning::{_PRIMARY_UNTIL_VAR} could not be written; "
+                "reviews keep starting on token 1"
+            )
+            token_1_reset = epoch
+        else:
+            _summary(
+                f"Claude token 1 usage limit detected: {_PRIMARY_UNTIL_VAR} "
+                f"set, reviews start on token 2 until epoch {token_1_reset}"
+            )
+
+    epoch_2 = _scan("EXEC_FILE_2", "Claude token 2 auth switch", now)
+    if epoch_2 is None:
+        return
+    _force_api(corp_token, min(epoch_2, token_1_reset), now)
+
+
 # restore_if_due's outcomes.
 RESTORE_ABSENT = "absent"
 RESTORE_NOT_DUE = "not_due"
 RESTORE_STOPPED = "stopped"
 RESTORE_DONE = "restored"
+# restore_primary only: deleted because it held the probe's `confirmed`.
+RESTORE_CONFIRMED = "restored_confirmed"
 
 
 def restore_if_due(corp_token: str, confirmed_until: str | None = None) -> str:
@@ -695,6 +794,51 @@ def restore_if_due(corp_token: str, confirmed_until: str | None = None) -> str:
     return RESTORE_DONE if force_ok and until_ok else RESTORE_STOPPED
 
 
+def restore_primary(corp_token: str, *, confirmed: str | None = None) -> str:
+    """Delete CLAUDE_OAUTH_PRIMARY_UNTIL once token 1 is usable again
+    (AT-4839), and say what happened, as restore_if_due does.
+
+    Due when its epoch has passed, when it is not an epoch, or when it is
+    further out than any limit window; or at once when it still holds
+    `confirmed`, the value it held when a probe of token 1 succeeded
+    ("" for none), as restore_if_due's confirmed_until: a record a review
+    wrote after the probe is judged by its own epoch. Re-read before the
+    delete, so a
+    value a review renewed since the first read is kept. A failed first
+    read raises StateUnreadable, as auth_state does, so it is not reported
+    as RESTORE_ABSENT. A delete on the `confirmed` match returns
+    RESTORE_CONFIRMED, one on the time rules RESTORE_DONE, so the caller
+    can name the reason.
+    """
+    original = _read_state_var(corp_token, _PRIMARY_UNTIL_VAR)
+    if original is None:
+        return RESTORE_ABSENT
+    epoch = _epoch(original)
+    now = time.time()
+    by_probe = original == confirmed
+    if not by_probe and epoch is not None:
+        if epoch - now > _MAX_LIMIT_WINDOW_SEC:
+            # As restore_if_due does for CLAUDE_FORCE_API_UNTIL (AT-3469).
+            print(
+                f"::warning::{_PRIMARY_UNTIL_VAR}={epoch} is more than 7 days "
+                "ahead, beyond any Claude limit window; deleting it"
+            )
+        elif now <= epoch:
+            _summary(f"Claude token 1 restore not due yet (epoch {epoch})")
+            return RESTORE_NOT_DUE
+    if _get_org_var(corp_token, _PRIMARY_UNTIL_VAR) != original:
+        _summary("Claude token 1 restore skipped: the value changed; retry later")
+        return RESTORE_STOPPED
+    ok = _delete_org_var(corp_token, _PRIMARY_UNTIL_VAR)
+    _summary(
+        f"Claude token 1 restored: deleted {_PRIMARY_UNTIL_VAR} "
+        f"({'ok' if ok else 'failed'})"
+    )
+    if not ok:
+        return RESTORE_STOPPED
+    return RESTORE_CONFIRMED if by_probe else RESTORE_DONE
+
+
 def main() -> None:
     if len(sys.argv) == 3 and sys.argv[1] == "classify" and sys.argv[2] in _ATTEMPTS:
         # No token and no API call: the answer is only ever false on error.
@@ -705,7 +849,7 @@ def main() -> None:
         return
     if len(sys.argv) != 2 or sys.argv[1] != "detect-and-switch":
         print(
-            f"Usage: {sys.argv[0]} <detect-and-switch|classify oauth|classify api>",
+            f"Usage: {sys.argv[0]} <detect-and-switch|classify oauth|classify oauth2|classify api>",
             file=sys.stderr,
         )
         sys.exit(1)
