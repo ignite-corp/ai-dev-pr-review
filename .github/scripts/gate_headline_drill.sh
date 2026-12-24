@@ -83,6 +83,10 @@
 #      outside the four or listed twice, and an exemption that leaves the
 #      responses under ceil(M/2)+1 of M >= 3 are refused; controls cut the
 #      quorum clause and the bold-only read
+#   8c. a carried approval (AT-4820) -- the origin round's bold Result with
+#      a `| carried over from <origin>` segment after it -- passes like the
+#      approval it carries, quota-exempt segment included, and is refused
+#      on the same fractions and denominators as any other
 #   9. verdict_dispositions, (c)'s one call site, reads every verdict (a)
 #      named through one loop that never asks which kind: a kind (ii)
 #      approval that lists a major in the aggregate's item shape blocks
@@ -881,6 +885,23 @@ EXPECTED=6
 chk "a name listed twice counts once: 4/6 is not 6 less 2" "$(verdict "$FN" "$H_QX_DUP")" block
 EXPECTED=3
 chk "on a roster of three, one exempt leaves 2/3, under ceil(3/2)+1, refused" "$(verdict "$FN" "$H_QX_THREE")" block
+
+echo "5p. a carried approval is read like the approval it carries (AT-4820)"
+# format_carried_summary in aggregate_reviews.py: the origin round's
+# fraction and quota-exempt segment, then the carried segment, all inside
+# the bold Result; test_aggregate_carry_over.py pins the producer side.
+H_CARRY='**Result: [OK] Approved | 3/4 reviewers | quota-exempt: copilot | carried over from 822416978abc** -- 3/4 LLM responses on 822416978abc -- carried over, no LLM review ran on this head'
+H_CARRY_FULL='**Result: [OK] Approved | 3/3 reviewers | carried over from 822416978abc** -- 3/3 LLM responses on 822416978abc -- carried over, no LLM review ran on this head'
+H_CARRY_SHORT='**Result: [OK] Approved | 2/4 reviewers | quota-exempt: copilot | carried over from 822416978abc** -- 2/4 LLM responses on 822416978abc -- carried over, no LLM review ran on this head'
+EXPECTED=4
+chk "a carried 3/4 with copilot quota-exempt passes" "$(verdict "$FN" "$H_CARRY")" pass
+chk "a carried 3/4 short beyond the exemption is refused" "$(verdict "$FN" "$H_CARRY_SHORT")" block
+chk "a carried 3/3 against a roster of four is refused" "$(verdict "$FN" "$H_CARRY_FULL")" block
+EXPECTED=3
+chk "a carried full 3/3 passes" "$(verdict "$FN" "$H_CARRY_FULL")" pass
+# shellcheck disable=SC1090,SC2034  # the function reads EXPECTED_REVIEWERS
+out=$(. "$FN"; EXPECTED_REVIEWERS=4; "$FUNC_NAME" "$H_CARRY")
+chk "the carried segment does not hide the exemption before it" "$(printf '%s\n' "$out" | grep -c 'quota-exempt 1')" 1
 
 echo "5b. (c): each unreviewed major needs a thread at its path:line or a later quoted reply"
 # shellcheck disable=SC2016  # the backticks are the aggregate's own
